@@ -2643,7 +2643,7 @@ class TurnSummarizer:
             '  "done": ["1 to 3 terse bullets on outcomes/fixes, starting with **Bold topic:** and stating clearly who acted (required, non-empty)"],\n'
             "  \"checks\": [\"0 to 6 short labels for checks that PASSED: keep each distinct service/environment check on its own line (e.g. 'HTTP health (12/12 endpoints)', 'systemd units (0 failed)'), and collapse local pre-PR build/lint/test commands into ONE line per PR (e.g. 'auth#142 lint & unit tests'); empty [] if no checks ran; never put failed checks here\"],\n"
             '  "findings": ["0 to 4 bullets on UNFIXED bugs, failed checks, warnings, or hold notes not already covered in done, prefixed with [P1] (urgent/broken), [P2] (warning/non-blocking), or [Note] (neutral FYI); empty [] if none"],\n'
-            '  "attention": ["0 to 2 bullets ONLY when the user must decide or approve something right now, stating **Topic:** decision + recommendation; empty [] if none"]\n'
+            '  "attention": ["0 to 2 bullets ONLY when the user must decide or approve something right now, stating **Topic:** the decision, plus the agent\'s recommendation only if the log states one (never invent one); empty [] if none"]\n'
             "}\n\n"
             "<untrusted_terminal_output>\n"
             f"{safe_inner}\n"

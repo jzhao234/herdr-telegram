@@ -6517,6 +6517,11 @@ class SummaryBackupTest(unittest.TestCase):
             self.assertEqual(len(tg.sent), 1, async_summaries)
             self.assertIn("Summary unavailable; the reply ends:", tg.sent[0]["text"])
 
+    def test_prompt_asks_for_a_recommendation_only_when_the_log_has_one(self) -> None:
+        prompt = TurnSummarizer._build_prompt("Which account should host it, personal or work?")
+        self.assertIn("the agent's recommendation only if the log states one (never invent one)", prompt)
+        self.assertNotIn("decision + recommendation", prompt)
+
     def test_failed_summary_keeps_only_the_reply_tail(self) -> None:
         turn = "\n".join(f"Line {i}: checked service {i} and recorded the result in the log." for i in range(80))
         snap = make_snap()
