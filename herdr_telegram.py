@@ -5038,7 +5038,8 @@ class BridgeDaemon:
                             if tracked.hold_gen != tracked.generation:
                                 hold_s = (
                                     0.0
-                                    if tracked.fast_track_done or not route.hold_on_short_timers
+                                    if (tracked.fast_track_done and route.fast_track_replies)
+                                    or not route.hold_on_short_timers
                                     else detect_mid_workflow_hold_seconds(raw_output, base_idle_delay)
                                 )
                                 tracked.hold_seconds = hold_s

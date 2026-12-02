@@ -1343,6 +1343,69 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             done = [m for m in tg.sent[sent_before:] if "<b>Done</b>" in m["text"]]
             self.assertEqual(len(done), 1)
 
+    def test_done_replies_only_without_fast_track_still_holds_for_a_short_timer(self) -> None:
+        def snap(status: str, seq: int) -> AgentSnapshot:
+            return make_snap(
+                pane_id="w41:p1", workspace_id="w41", workspace_label="factory-F11", status=status, state_change_seq=seq
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            herdr = FakeHerdr({"w41:p1": snap("blocked", 1)})
+            herdr.visible_outputs["w41:p1"] = "Do you want to run?\n1. Yes\n2. No\n"
+            tg = FakeTelegram()
+            route = RouteRule(
+                name="factory", match_workspaces=("factory-*",), done_replies_only=True, fast_track_replies=False
+            )
+            daemon = BridgeDaemon(
+                herdr=herdr,  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                clock=clock,
+                rule_engine=RuleEngine(defaults=RouteDefaults(), routes=(route,)),
+                async_summaries=False,
+            )
+            daemon.poll_herdr_once()
+            clock.advance(30.0)
+            snapshots = daemon.poll_herdr_once()
+            daemon.handle_update(
+                {
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 600,
+                        "date": time.time(),
+                        "chat": {"id": 777, "type": "private"},
+                        "from": {"id": 777},
+                        "text": "rebase it",
+                        "reply_to_message": {"message_id": tg.sent[-1]["message_id"]},
+                    },
+                },
+                snapshots,
+                bot_role="default",
+            )
+            sent_before = len(tg.sent)
+            # The answer starts with a short timer: the bridge waits for it instead of sending the interim turn.
+            herdr.snapshots["w41:p1"] = snap("working", 2)
+            daemon.poll_herdr_once()
+            herdr.outputs["w41:p1"] = (
+                "● Scheduled 1 timer (120s: Re-check CI)\n\n  Pushed the rebase; waiting 120s for CI to start.\n"
+            )
+            herdr.snapshots["w41:p1"] = snap("idle", 3)
+            daemon.poll_herdr_once()
+            clock.advance(95.0)
+            daemon.poll_herdr_once()
+            self.assertEqual([m for m in tg.sent[sent_before:] if "<b>Done</b>" in m["text"]], [])
+            herdr.snapshots["w41:p1"] = snap("working", 4)
+            daemon.poll_herdr_once()
+            herdr.outputs["w41:p1"] = "Rebased onto main and pushed; CI is green."
+            herdr.snapshots["w41:p1"] = snap("idle", 5)
+            daemon.poll_herdr_once()
+            clock.advance(95.0)
+            daemon.poll_herdr_once()
+            done = [m for m in tg.sent[sent_before:] if "<b>Done</b>" in m["text"]]
+            self.assertEqual(len(done), 1)
+
     def test_done_replies_only_is_read_from_a_route(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_dir = Path(tmp)
