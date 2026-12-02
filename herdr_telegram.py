@@ -4474,8 +4474,11 @@ class BridgeDaemon:
             return found
         return resolve_canonical_pane_id(raw_target, snapshots)
 
-    def _is_suppressed_support(self, snap: AgentSnapshot, snapshots: dict[str, AgentSnapshot]) -> bool:
-        return self._route_for_snapshot(snap).suppress_support_done and is_cowork_support(snap, snapshots)
+    def _mutes_routine_done(self, snap: AgentSnapshot, snapshots: dict[str, AgentSnapshot]) -> bool:
+        """Whether this pane's routine Done digest is not sent: a /cowork helper pane, or a route with
+        done_replies_only. Callers still send a Done that answers the user's reply (fast track)."""
+        route = self._route_for_snapshot(snap)
+        return route.done_replies_only or (route.suppress_support_done and is_cowork_support(snap, snapshots))
 
     def _summarizer_for_route(self, route: ResolvedRoute) -> TurnSummarizer:
         defs = self.rule_engine.defaults
@@ -4783,7 +4786,7 @@ class BridgeDaemon:
             tracked.prepared_all_green = False
             tracked.hold_seconds = 0.0
             tracked.hold_gen = -1
-            if not tracked.fast_track_done and self._is_suppressed_support(snap, snapshots):
+            if not tracked.fast_track_done and self._mutes_routine_done(snap, snapshots):
                 tracked.pending_kind = None
                 tracked.pending_seq = 0
                 tracked.notified_done_gen = tracked.generation
@@ -4804,7 +4807,7 @@ class BridgeDaemon:
             elif (
                 tracked.pending_kind == "done"
                 and not tracked.fast_track_done
-                and self._is_suppressed_support(snap, snapshots)
+                and self._mutes_routine_done(snap, snapshots)
             ):
                 tracked.pending_kind = None
                 tracked.pending_seq = 0
@@ -4885,7 +4888,7 @@ class BridgeDaemon:
                 or tracked.notified_done_gen == tracked.generation
             ):
                 continue
-            if not tracked.fast_track_done and self._is_suppressed_support(live_snap, snapshots):
+            if not tracked.fast_track_done and self._mutes_routine_done(live_snap, snapshots):
                 tracked.pending_kind = None
                 tracked.notified_done_gen = tracked.generation
                 continue
@@ -5016,7 +5019,7 @@ class BridgeDaemon:
                     required_wait = tracked.hold_seconds if tracked.hold_gen == tracked.generation else base_idle_delay
                     if (now - tracked.pending_since) < max(base_idle_delay, required_wait):
                         continue
-                    if not tracked.fast_track_done and self._is_suppressed_support(snap, snapshots):
+                    if not tracked.fast_track_done and self._mutes_routine_done(snap, snapshots):
                         tracked.notified_done_gen = tracked.generation
                         tracked.pending_kind = None
                         tracked.prepared_text = None
@@ -5106,7 +5109,7 @@ class BridgeDaemon:
                     ):
                         self._update_tracked_agent(key, fresh_snap, fresh_snapshots, self.clock())
                         continue
-                    if not tracked.fast_track_done and self._is_suppressed_support(fresh_snap, fresh_snapshots):
+                    if not tracked.fast_track_done and self._mutes_routine_done(fresh_snap, fresh_snapshots):
                         tracked.notified_done_gen = tracked.generation
                         tracked.pending_kind = None
                         tracked.prepared_text = None

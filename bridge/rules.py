@@ -88,6 +88,7 @@ class RouteDefaults:
     silent_when_green: bool = False
     hold_on_short_timers: bool = True
     suppress_support_done: bool = True
+    done_replies_only: bool = False
     include_output: bool = True
     summary_provider: str = "auto"
     summary_model: str = ""
@@ -110,6 +111,7 @@ class RouteRule:
     silent_when_green: bool | None = None
     hold_on_short_timers: bool | None = None
     suppress_support_done: bool | None = None
+    done_replies_only: bool | None = None
     include_output: bool | None = None
     summary_provider: str | None = None
     summary_model: str | None = None
@@ -147,6 +149,7 @@ class ResolvedRoute:
     silent_when_green: bool
     hold_on_short_timers: bool
     suppress_support_done: bool
+    done_replies_only: bool
     include_output: bool
     summary_provider: str
     summary_model: str
@@ -215,6 +218,11 @@ class RuleEngine:
                 matched.suppress_support_done
                 if (matched and matched.suppress_support_done is not None)
                 else d.suppress_support_done
+            ),
+            done_replies_only=(
+                matched.done_replies_only
+                if (matched and matched.done_replies_only is not None)
+                else d.done_replies_only
             ),
             include_output=(
                 matched.include_output if (matched and matched.include_output is not None) else d.include_output

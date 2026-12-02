@@ -116,7 +116,7 @@ default_model = "o4-mini"
 ```
 
 - **All 22 Herdr agent kinds supported:** `/spawn --agent <name>` works out of the box with `claude`, `codex`, `gemini`, `agy`, `opencode`, `cursor`, `pi`, `amp`, `droid`, `cline`, `copilot`, `devin`, `grok`, `hermes`, `kilo`, `kimi`, `kiro`, `maki`, `mastracode`, `omp`, `qodercli`, and `qwen`, plus any `[agents.<alias>]` profile you define (`spawn_args`, `model_patterns`, `prompt_prefixes`, `footer_patterns`, `default_model`).
-- **Ordered `[[routes]]` + `[defaults]`:** Route panes across `1..N` Telegram bots by `match_workspaces`, `match_agents`, `match_names`, or `match_titles` globs, with per-route `idle_delay_seconds`, `blocked_delay_seconds`, `fast_track_replies`, `silent_when_green`, `hold_on_short_timers`, `suppress_support_done`, `include_output`, `summary_provider`, `summary_model`, and `summary_style`.
+- **Ordered `[[routes]]` + `[defaults]`:** Route panes across `1..N` Telegram bots by `match_workspaces`, `match_agents`, `match_names`, or `match_titles` globs, with per-route `idle_delay_seconds`, `blocked_delay_seconds`, `fast_track_replies`, `silent_when_green`, `hold_on_short_timers`, `suppress_support_done`, `done_replies_only`, `include_output`, `summary_provider`, `summary_model`, and `summary_style`.
 - **Per-channel model handles:** Model handles (`🤖 Opus`, `🤖 Sonnet`, `🤖 GPT5`) are numbered independently per routed bot channel (`Opus1`, `Opus2` only when multiple lead panes share a model on the same bot, ignoring background `/cowork` helper panes).
 
 ---

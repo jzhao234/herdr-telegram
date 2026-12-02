@@ -392,6 +392,7 @@ def load_bridge_config(
         silent_when_green=_as_bool(defaults_tbl.get("silent_when_green"), False),
         hold_on_short_timers=_as_bool(defaults_tbl.get("hold_on_short_timers"), True),
         suppress_support_done=_as_bool(defaults_tbl.get("suppress_support_done"), True),
+        done_replies_only=_as_bool(defaults_tbl.get("done_replies_only"), False),
         include_output=include_output,
         summary_provider=def_prov,
         summary_model=def_model,
@@ -429,6 +430,7 @@ def load_bridge_config(
                     silent_when_green=_as_opt_bool(r_tbl.get("silent_when_green")),
                     hold_on_short_timers=_as_opt_bool(r_tbl.get("hold_on_short_timers")),
                     suppress_support_done=_as_opt_bool(r_tbl.get("suppress_support_done")),
+                    done_replies_only=_as_opt_bool(r_tbl.get("done_replies_only")),
                     include_output=_as_opt_bool(r_tbl.get("include_output")),
                     summary_provider=(
                         str(r_tbl["summary_provider"]).strip() if r_tbl.get("summary_provider") is not None else None

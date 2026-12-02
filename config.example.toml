@@ -44,6 +44,7 @@ fast_track_replies = true
 silent_when_green = false
 hold_on_short_timers = true
 suppress_support_done = true
+done_replies_only = false
 include_output = true
 summary_provider = "auto"
 summary_model = ""

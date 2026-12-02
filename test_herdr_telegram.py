@@ -1262,6 +1262,93 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             self.assertIn("⚠️ <b>Blocked</b>", tg.sent[-1]["text"])
             self.assertEqual(tg.sent[-1]["reply_markup"]["inline_keyboard"][-1][-1]["callback_data"], "read:w22:p2")
 
+    def test_done_replies_only_mutes_routine_done_but_answers_replies_and_blocks(self) -> None:
+        def snap(status: str, seq: int) -> AgentSnapshot:
+            return make_snap(
+                pane_id="w40:p1", workspace_id="w40", workspace_label="factory-F10", status=status, state_change_seq=seq
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            herdr = FakeHerdr({"w40:p1": snap("working", 1)})
+            herdr.outputs["w40:p1"] = "I opened PR #2276 and reported it to the factory."
+            tg = FakeTelegram()
+            engine = RuleEngine(
+                defaults=RouteDefaults(),
+                routes=(RouteRule(name="factory", match_workspaces=("factory-*",), done_replies_only=True),),
+            )
+            daemon = BridgeDaemon(
+                herdr=herdr,  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                clock=clock,
+                rule_engine=engine,
+                async_summaries=False,
+            )
+            daemon.poll_herdr_once()
+            # A turn that ends on its own: no Done text, however long it waits.
+            herdr.snapshots["w40:p1"] = snap("idle", 2)
+            daemon.poll_herdr_once()
+            clock.advance(95.0)
+            daemon.poll_herdr_once()
+            clock.advance(600.0)
+            daemon.poll_herdr_once()
+            self.assertEqual(tg.sent, [])
+
+            # A dialog still reaches the phone.
+            herdr.snapshots["w40:p1"] = snap("blocked", 3)
+            daemon.poll_herdr_once()
+            clock.advance(30.0)
+            snapshots = daemon.poll_herdr_once()
+            self.assertEqual(len(tg.sent), 1)
+            self.assertIn("⚠️ <b>Blocked</b>", tg.sent[-1]["text"])
+
+            # A reply to it is answered with the agent's Done text (it says what approve printed).
+            daemon.handle_update(
+                {
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 500,
+                        "date": time.time(),
+                        "chat": {"id": 777, "type": "private"},
+                        "from": {"id": 777},
+                        "text": "yes F-10",
+                        "reply_to_message": {"message_id": tg.sent[-1]["message_id"]},
+                    },
+                },
+                snapshots,
+                bot_role="default",
+            )
+            sent_before = len(tg.sent)
+            herdr.snapshots["w40:p1"] = snap("working", 4)
+            daemon.poll_herdr_once()
+            herdr.outputs["w40:p1"] = "factory approve printed: F-10 approved; the factory merges it next."
+            herdr.snapshots["w40:p1"] = snap("idle", 5)
+            daemon.poll_herdr_once()
+            clock.advance(5.0)
+            daemon.poll_herdr_once()
+            done = [m for m in tg.sent[sent_before:] if "<b>Done</b>" in m["text"]]
+            self.assertEqual(len(done), 1)
+
+    def test_done_replies_only_is_read_from_a_route(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            env_path = cfg_dir / "env"
+            env_path.write_text("TELEGRAM_BOT_TOKEN=111:tok\nTELEGRAM_CHAT_ID=777\n", encoding="utf-8")
+            toml_path = cfg_dir / "config.toml"
+            toml_path.write_text(
+                '[[routes]]\nname = "factory"\nmatch_workspaces = ["factory-*"]\ndone_replies_only = true\n',
+                encoding="utf-8",
+            )
+            cfg = load_bridge_config(toml_path, env_path=env_path, environ={})
+            factory = cfg.rule_engine.resolve(
+                make_snap("w1:p1", workspace_label="factory-F3"), available_bots={"default"}
+            )
+            other = cfg.rule_engine.resolve(make_snap("w2:p1", workspace_label="Upgrade"), available_bots={"default"})
+            self.assertTrue(factory.done_replies_only)
+            self.assertFalse(other.done_replies_only)
+
     def test_dynamic_blocked_buttons_numbered_4_options_and_prose_list_rejection(self) -> None:
         four_opt_dialog = (
             "────────────────────────────────────────────────────────────────────\n"
