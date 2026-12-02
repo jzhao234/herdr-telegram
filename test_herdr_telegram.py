@@ -1263,6 +1263,11 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             self.assertEqual(tg.sent[-1]["reply_markup"]["inline_keyboard"][-1][-1]["callback_data"], "read:w22:p2")
 
     def test_done_replies_only_mutes_routine_done_but_answers_replies_and_blocks(self) -> None:
+        for fast_track in (True, False):
+            with self.subTest(fast_track_replies=fast_track):
+                self._check_done_replies_only(fast_track)
+
+    def _check_done_replies_only(self, fast_track: bool) -> None:
         def snap(status: str, seq: int) -> AgentSnapshot:
             return make_snap(
                 pane_id="w40:p1", workspace_id="w40", workspace_label="factory-F10", status=status, state_change_seq=seq
@@ -1275,7 +1280,14 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             tg = FakeTelegram()
             engine = RuleEngine(
                 defaults=RouteDefaults(),
-                routes=(RouteRule(name="factory", match_workspaces=("factory-*",), done_replies_only=True),),
+                routes=(
+                    RouteRule(
+                        name="factory",
+                        match_workspaces=("factory-*",),
+                        done_replies_only=True,
+                        fast_track_replies=fast_track,
+                    ),
+                ),
             )
             daemon = BridgeDaemon(
                 herdr=herdr,  # type: ignore[arg-type]
@@ -1326,7 +1338,7 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             herdr.outputs["w40:p1"] = "factory approve printed: F-10 approved; the factory merges it next."
             herdr.snapshots["w40:p1"] = snap("idle", 5)
             daemon.poll_herdr_once()
-            clock.advance(5.0)
+            clock.advance(5.0 if fast_track else 95.0)  # without fast track, after the usual wait
             daemon.poll_herdr_once()
             done = [m for m in tg.sent[sent_before:] if "<b>Done</b>" in m["text"]]
             self.assertEqual(len(done), 1)

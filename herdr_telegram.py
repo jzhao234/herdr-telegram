@@ -4653,9 +4653,12 @@ class BridgeDaemon:
         self.known_agents[key] = (tracked.status, tracked.seq)
 
     def _arm_fast_track_done(self, pane_id: str, snap: AgentSnapshot | None) -> None:
-        """Mark a pane so the next completion in response to a Telegram interaction skips the idle wait."""
-        if snap is not None and not self._route_for_snapshot(snap).fast_track_replies:
-            return
+        """Mark a pane so the next completion in response to a Telegram interaction skips the idle wait
+        (fast_track_replies) and, on a done_replies_only route, is the one Done digest that goes out."""
+        if snap is not None:
+            route = self._route_for_snapshot(snap)
+            if not (route.fast_track_replies or route.done_replies_only):
+                return
         matched = False
         if snap is not None:
             key = (snap.pane_id, snap.terminal_id)
