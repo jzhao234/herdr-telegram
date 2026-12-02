@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import http.client
 import importlib.machinery
 import importlib.util
 import io
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -6214,6 +6216,339 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class SummaryBackupTest(unittest.TestCase):
+    LONG_TURN = ("Merged auth#142 after CI passed and rolled out api v1.4.2 to 3/3 hosts.\n" * 6).strip()
+
+    def _pair(self) -> tuple[TurnSummarizer, TurnSummarizer]:
+        backup = TurnSummarizer(
+            provider="codex", model="gpt-6-astra", min_chars=40, binary="/opt/codex", env={}, which_fn=lambda _: None
+        )
+        primary = TurnSummarizer(
+            provider="agy",
+            model="gemini-4-neon-medium",
+            min_chars=40,
+            binary="/opt/agy",
+            env={},
+            which_fn=lambda _: None,
+            backup=backup,
+        )
+        return primary, backup
+
+    @staticmethod
+    def _fake_run(calls: list[list[str]], agy_ok: dict[str, bool], codex_ok: bool = True) -> Any:
+        digest = {"done": ["**Auth fix (auth#142 by 🤖):** I merged it after checks passed."]}
+
+        def run(cmd: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[0] == "/opt/agy":
+                if not agy_ok["ok"]:
+                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="model not found")
+                out = {"status": "SUCCESS", "response": json.dumps(digest)}
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps(out), stderr="")
+            if not codex_ok:
+                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="usage limit")
+            Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(digest), encoding="utf-8")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        return run
+
+    def test_backup_writes_the_digest_when_the_primary_fails(self) -> None:
+        primary, backup = self._pair()
+        calls: list[list[str]] = []
+        agy_ok = {"ok": False}
+        with (
+            tempfile.TemporaryDirectory() as codex_home,
+            patch.dict("os.environ", {"CODEX_HOME": codex_home}),
+            patch("subprocess.run", side_effect=self._fake_run(calls, agy_ok)),
+        ):
+            Path(codex_home, "auth.json").write_text("{}", encoding="utf-8")
+            digest = primary.summarize(self.LONG_TURN)
+        self.assertIsNotNone(digest)
+        self.assertEqual([c[0] for c in calls], ["/opt/agy", "/opt/codex"])
+        codex_cmd = calls[1]
+        self.assertIn("--ignore-user-config", codex_cmd)
+        self.assertEqual(codex_cmd[codex_cmd.index("-c") + 1], 'model_reasoning_effort="low"')
+        self.assertEqual(codex_cmd[codex_cmd.index("-m") + 1], "gpt-6-astra")
+
+        calls.clear()
+        agy_ok["ok"] = True
+        with patch("subprocess.run", side_effect=self._fake_run(calls, agy_ok)):
+            self.assertIsNotNone(primary.summarize(self.LONG_TURN))
+        self.assertEqual([c[0] for c in calls], ["/opt/agy"])
+
+    def test_codex_keeps_user_config_without_a_file_login(self) -> None:
+        _, backup = self._pair()
+        calls: list[list[str]] = []
+        with (
+            tempfile.TemporaryDirectory() as codex_home,
+            patch.dict("os.environ", {"CODEX_HOME": codex_home}),
+            patch("subprocess.run", side_effect=self._fake_run(calls, {"ok": True})),
+        ):
+            self.assertIsNotNone(backup.summarize(self.LONG_TURN))
+        self.assertNotIn("--ignore-user-config", calls[0])
+        self.assertIn('model_reasoning_effort="low"', calls[0])
+
+    def test_codex_keeps_a_keyring_login_setting_and_its_home(self) -> None:
+        _, backup = self._pair()
+        seen: list[tuple[list[str], dict[str, str]]] = []
+
+        def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen.append((cmd, kwargs["env"]))
+            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as codex_home, patch.dict("os.environ", {"CODEX_HOME": codex_home}):
+            Path(codex_home, "auth.json").write_text("{}", encoding="utf-8")
+            Path(codex_home, "config.toml").write_text('cli_auth_credentials_store = "keyring"\n', encoding="utf-8")
+            with patch("subprocess.run", side_effect=run):
+                backup.summarize(self.LONG_TURN)
+                Path(codex_home, "config.toml").write_text('model = "gpt-6-astra"\n', encoding="utf-8")
+                backup.summarize(self.LONG_TURN)
+                Path(codex_home, "config.toml").write_text("not = [valid toml", encoding="utf-8")
+                backup.summarize(self.LONG_TURN)
+        self.assertNotIn("--ignore-user-config", seen[0][0])
+        self.assertIn("--ignore-user-config", seen[1][0])
+        self.assertNotIn("--ignore-user-config", seen[2][0])
+        self.assertEqual(seen[0][1].get("CODEX_HOME"), codex_home)
+
+    def test_a_raising_backend_counts_as_a_failure_and_reaches_the_backup(self) -> None:
+        primary, backup = self._pair()
+        calls: list[list[str]] = []
+        with (
+            patch.object(primary, "_summarize_via_cli", side_effect=http.client.IncompleteRead(b"")),
+            patch("subprocess.run", side_effect=self._fake_run(calls, {"ok": True})),
+        ):
+            for _ in range(3):
+                self.assertIsNotNone(primary.summarize(self.LONG_TURN))
+        self.assertEqual([c[0] for c in calls], ["/opt/codex"] * 3)
+        self.assertEqual(len(primary.take_alerts()), 1)
+
+    def test_both_failing_returns_none_and_short_turns_skip_the_llm(self) -> None:
+        primary, _ = self._pair()
+        calls: list[list[str]] = []
+        with patch("subprocess.run", side_effect=self._fake_run(calls, {"ok": False}, codex_ok=False)):
+            self.assertIsNone(primary.summarize(self.LONG_TURN))
+            self.assertIsNone(primary.summarize("ok"))
+        self.assertEqual(len(calls), 2)
+
+    def test_disabled_backup_is_dropped(self) -> None:
+        off = TurnSummarizer(provider="off", env={}, which_fn=lambda _: None)
+        primary = TurnSummarizer(provider="agy", binary="/opt/agy", env={}, which_fn=lambda _: None, backup=off)
+        self.assertIsNone(primary.backup)
+
+    def test_alerts_once_after_three_failures_and_once_on_recovery(self) -> None:
+        primary, backup = self._pair()
+        calls: list[list[str]] = []
+        agy_ok = {"ok": False}
+        with patch("subprocess.run", side_effect=self._fake_run(calls, agy_ok)):
+            for _ in range(2):
+                primary.summarize(self.LONG_TURN)
+            self.assertEqual(primary.take_alerts(), [])
+            primary.summarize(self.LONG_TURN)
+            alerts = primary.take_alerts()
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("🟡 [P2] Done summaries on agy:gemini-4-neon-medium failed 3 times in a row", alerts[0])
+            self.assertIn("Using backup codex:gpt-6-astra meanwhile.", alerts[0])
+            self.assertNotIn("\u2014", alerts[0])
+            primary.summarize(self.LONG_TURN)
+            self.assertEqual(primary.take_alerts(), [])
+            agy_ok["ok"] = True
+            primary.summarize(self.LONG_TURN)
+            self.assertEqual(
+                primary.take_alerts(), ["🟢 Done summaries are working again on agy:gemini-4-neon-medium."]
+            )
+            primary.summarize(self.LONG_TURN)
+            self.assertEqual(primary.take_alerts(), [])
+        self.assertEqual(backup.take_alerts(), [])
+
+    def test_a_success_resets_the_failure_count(self) -> None:
+        primary, _ = self._pair()
+        agy_ok = {"ok": False}
+        with patch("subprocess.run", side_effect=self._fake_run([], agy_ok)):
+            for ok in (False, False, True, False, False):
+                agy_ok["ok"] = ok
+                primary.summarize(self.LONG_TURN)
+        self.assertEqual(primary.take_alerts(), [])
+
+    def test_failing_backup_alerts_that_texts_show_the_last_lines(self) -> None:
+        primary, backup = self._pair()
+        with patch("subprocess.run", side_effect=self._fake_run([], {"ok": False}, codex_ok=False)):
+            for _ in range(3):
+                primary.summarize(self.LONG_TURN)
+        alerts = backup.take_alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("codex:gpt-6-astra failed 3 times", alerts[0])
+        self.assertIn("Done texts show the reply's last lines instead of a summary.", alerts[0])
+
+    def test_daemon_texts_queued_alerts_to_the_default_chat(self) -> None:
+        primary, backup = self._pair()
+        for _ in range(3):
+            primary._record_outcome(ok=False)
+            backup._record_outcome(ok=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            tg = FakeTelegram()
+            daemon = BridgeDaemon(
+                herdr=FakeHerdr({}),  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                summarizer=primary,
+                clock=FakeClock(),
+            )
+            try:
+                daemon.poll_herdr_once()
+                daemon.poll_herdr_once()
+            finally:
+                daemon.close()
+        texts = [m["text"] for m in tg.sent]
+        self.assertEqual(len(texts), 2)
+        self.assertTrue(all(m["chat_id"] == "777" for m in tg.sent))
+        self.assertIn("agy:gemini-4-neon-medium failed 3 times", texts[0])
+        self.assertIn("codex:gpt-6-astra failed 3 times", texts[1])
+
+    def test_alert_survives_a_transient_send_failure_and_drops_on_a_permanent_one(self) -> None:
+        primary, _ = self._pair()
+        for _ in range(3):
+            primary._record_outcome(ok=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            tg = FakeTelegram(fail_on_call=1)
+            daemon = BridgeDaemon(
+                herdr=FakeHerdr({}),  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                summarizer=primary,
+                clock=FakeClock(),
+            )
+            try:
+                daemon.poll_herdr_once()
+                self.assertEqual(tg.sent, [])
+                daemon.poll_herdr_once()
+                self.assertEqual(len(tg.sent), 1)
+                self.assertIn("failed 3 times", tg.sent[0]["text"])
+
+                primary._record_outcome(ok=True)
+                forbidden = urllib.error.HTTPError("https://api.telegram.org", 403, "Forbidden", {}, None)  # type: ignore[arg-type]
+                self.addCleanup(forbidden.close)
+                with patch.object(tg, "send_message", side_effect=forbidden):
+                    daemon.poll_herdr_once()
+                daemon.poll_herdr_once()
+                self.assertEqual(len(tg.sent), 1)
+            finally:
+                daemon.close()
+
+    def test_routes_resolving_to_the_default_backend_share_its_summarizer(self) -> None:
+        primary, _ = self._pair()
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = BridgeDaemon(
+                herdr=FakeHerdr({}),  # type: ignore[arg-type]
+                telegram=FakeTelegram(),  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                summarizer=primary,
+                clock=FakeClock(),
+            )
+            try:
+                route = dataclasses.replace(
+                    daemon.rule_engine.resolve(make_snap()),
+                    summary_provider="auto",
+                    summary_model="agy:gemini-4-neon-medium",
+                )
+                self.assertIs(daemon._summarizer_for_route(route), primary)
+                on_backup = dataclasses.replace(route, summary_provider="codex", summary_model="gpt-6-astra")
+                self.assertIs(daemon._summarizer_for_route(on_backup), primary.backup)
+            finally:
+                daemon.close()
+
+    def test_route_summarizers_share_the_backup(self) -> None:
+        primary, backup = self._pair()
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = BridgeDaemon(
+                herdr=FakeHerdr({}),  # type: ignore[arg-type]
+                telegram=FakeTelegram(),  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                summarizer=primary,
+                clock=FakeClock(),
+            )
+            try:
+                route = dataclasses.replace(
+                    daemon.rule_engine.resolve(make_snap()), summary_provider="claude", summary_model="haiku"
+                )
+                self.assertIs(daemon._summarizer_for_route(route).backup, backup)
+            finally:
+                daemon.close()
+
+    def test_daemon_sends_the_short_fallback_when_every_summary_fails(self) -> None:
+        class FailingSummarizer(AgyFlashSummarizer):
+            def __init__(self) -> None:
+                super().__init__(model="gemini-4-neon-medium", min_chars=20)
+
+            def summarize(self, cleaned_turn: str, **_: Any) -> DigestSections | None:
+                return None
+
+        for async_summaries in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                clock = FakeClock()
+                herdr = FakeHerdr({"w15:p1": make_snap(status="working", state_change_seq=1)})
+                herdr.outputs["w15:p1"] = "Finished the rollout and verified every host after the restart. " * 4
+                tg = FakeTelegram()
+                daemon = BridgeDaemon(
+                    herdr=herdr,  # type: ignore[arg-type]
+                    telegram=tg,  # type: ignore[arg-type]
+                    chat_id="777",
+                    state_path=Path(tmp) / "state.json",
+                    summarizer=FailingSummarizer(),
+                    async_summaries=async_summaries,
+                    clock=clock,
+                )
+                try:
+                    daemon.poll_herdr_once()
+                    herdr.snapshots["w15:p1"] = make_snap(status="idle", state_change_seq=2)
+                    daemon.poll_herdr_once()
+                    clock.advance(90.0)
+                    daemon.poll_herdr_once()
+                    daemon.drain_summary_jobs()
+                    clock.advance(2.0)
+                    daemon.poll_herdr_once()
+                finally:
+                    daemon.close()
+            self.assertEqual(len(tg.sent), 1, async_summaries)
+            self.assertIn("Summary unavailable; the reply ends:", tg.sent[0]["text"])
+
+    def test_failed_summary_keeps_only_the_reply_tail(self) -> None:
+        turn = "\n".join(f"Line {i}: checked service {i} and recorded the result in the log." for i in range(80))
+        snap = make_snap()
+        failed = format_done_message(snap, turn, digest=None, summary_failed=True)
+        plain = format_done_message(snap, turn, digest=None)
+        self.assertIn("Summary unavailable; the reply ends:", failed)
+        self.assertIn("Line 79:", failed)
+        self.assertNotIn("Line 60:", failed)
+        self.assertLess(len(failed), 900)
+        self.assertGreater(len(plain), 2000)
+        self.assertNotIn("Summary unavailable", plain)
+
+    def test_config_reads_the_backup_and_rejects_http_providers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            toml_path = Path(tmp) / "config.toml"
+            env_path = Path(tmp) / "env"
+            env_path.write_text("TELEGRAM_BOT_TOKEN=123:abc\nTELEGRAM_CHAT_ID=777\n", encoding="utf-8")
+            toml_path.write_text(
+                '[bridge]\nsummary_backup_provider = "Codex"\nsummary_backup_model = "gpt-6-astra"\n', encoding="utf-8"
+            )
+            cfg = load_bridge_config(toml_path, env_path=env_path, environ={})
+            self.assertEqual((cfg.summary_backup_provider, cfg.summary_backup_model), ("codex", "gpt-6-astra"))
+
+            env_cfg = load_bridge_config(toml_path, env_path=env_path, environ={"HERDR_SUMMARY_BACKUP_PROVIDER": "off"})
+            self.assertEqual(env_cfg.summary_backup_provider, "off")
+
+            unset = load_bridge_config(Path(tmp) / "missing.toml", env_path=env_path, environ={})
+            self.assertEqual(unset.summary_backup_provider, "")
+
+            toml_path.write_text('[bridge]\nsummary_backup_provider = "openai"\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_bridge_config(toml_path, env_path=env_path, environ={})
 
 
 if __name__ == "__main__":

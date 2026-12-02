@@ -18,7 +18,9 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -241,6 +243,11 @@ PROVIDER_DEFAULT_API_URLS: dict[str, str] = {
 }
 MAX_SUMMARY_INPUT_CHARS = 8000
 MAX_INFLIGHT_SUMMARIES = 4
+CLI_SUMMARY_PROVIDERS = ("claude", "codex", "gemini", "agy")
+# Consecutive failed summaries before the bridge texts a warning (and later a recovery note).
+SUMMARY_ALERT_AFTER_FAILURES = 3
+# Plain-text budget for a Done message whose summary failed: the reply's last few lines, not a screen dump.
+SUMMARY_FAILED_PLAIN_CHARS = 600
 MAX_MENU_OPTIONS = 9
 MAX_OPTION_BUTTON_CHARS = 44
 MAX_PRE_CHARS = 2400
@@ -2507,6 +2514,20 @@ def resolve_summary_backend(
     return prov, final_model, "", final_url, final_key
 
 
+def _codex_login_is_file() -> bool:
+    """Whether Codex reads its login from CODEX_HOME/auth.json, so a summary can skip the user's config.toml.
+
+    A keyring or auto credential store is itself a config.toml setting, which skipping the file would drop."""
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        user_cfg = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        user_cfg = {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+    return user_cfg.get("cli_auth_credentials_store", "file") == "file" and (codex_home / "auth.json").is_file()
+
+
 class TurnSummarizer:
     """Summarize completed agent turns via local CLI (claude, codex, gemini, agy) or HTTP API (OpenAI, Ollama, Anthropic, Gemini)."""
 
@@ -2522,6 +2543,7 @@ class TurnSummarizer:
         api_url: str = "",
         env: Mapping[str, str] | None = None,
         which_fn: Callable[[str], str | None] | None = None,
+        backup: TurnSummarizer | None = None,
     ) -> None:
         resolved_prov, resolved_mod, resolved_bin, resolved_url, resolved_key = resolve_summary_backend(
             provider=provider,
@@ -2540,6 +2562,13 @@ class TurnSummarizer:
         self.enabled = self.provider != "off"
         self.min_chars = max(0, min_chars)
         self.timeout_seconds = timeout_seconds
+        # Tried with the same prompt when this backend fails (a retired model, an outage).
+        self.backup = backup if backup is not None and backup.enabled else None
+        # Summaries run on worker threads; the daemon collects alerts from its own loop.
+        self._health_lock = threading.Lock()
+        self._consecutive_failures = 0
+        self._alerted = False
+        self._pending_alerts: list[str] = []
 
     @property
     def summary_label(self) -> str:
@@ -2567,7 +2596,7 @@ class TurnSummarizer:
                 env[key] = val
         provider_auth_keys: dict[str, tuple[str, ...]] = {
             "claude": ("ANTHROPIC_API_KEY",),
-            "codex": ("OPENAI_API_KEY",),
+            "codex": ("OPENAI_API_KEY", "CODEX_HOME"),
             "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         }
         for auth_key in provider_auth_keys.get(provider, ()):
@@ -2648,6 +2677,11 @@ class TurnSummarizer:
                     cmd = [
                         self.binary,
                         "exec",
+                        # The user's config.toml can start MCP servers and hooks or set a slow reasoning effort.
+                        # Skipping it would also drop a keyring login setting, so only skip it for file logins.
+                        *(["--ignore-user-config"] if _codex_login_is_file() else []),
+                        "-c",
+                        'model_reasoning_effort="low"',
                         "--ephemeral",
                         "--skip-git-repo-check",
                         "--sandbox",
@@ -2829,11 +2863,60 @@ class TurnSummarizer:
         redacted = redact_secrets(cleaned_turn)
         bounded = self._bound_input(redacted)
         prompt = self._build_prompt(bounded, extra_style=extra_style)
-        if self.provider in ("claude", "codex", "gemini", "agy"):
-            return self._summarize_via_cli(prompt)
-        if self.provider in ("openai", "ollama", "anthropic", "gemini-api"):
-            return self._summarize_via_http(prompt)
-        return None
+        digest = self._attempt(prompt)
+        if digest is None and self.backup is not None:
+            digest = self.backup._attempt(prompt)
+            if digest is not None:
+                logger.info("Backup summarizer %s wrote the digest", self.backup.summary_label)
+        return digest
+
+    def _attempt(self, prompt: str) -> DigestSections | None:
+        try:
+            if self.provider in CLI_SUMMARY_PROVIDERS:
+                digest = self._summarize_via_cli(prompt)
+            elif self.provider in ("openai", "ollama", "anthropic", "gemini-api"):
+                digest = self._summarize_via_http(prompt)
+            else:
+                return None
+        except Exception as exc:
+            logger.warning("%s summary raised %s", self.summary_label, redact_secrets(f"{type(exc).__name__}: {exc}"))
+            digest = None
+        self._record_outcome(ok=digest is not None)
+        return digest
+
+    def _record_outcome(self, *, ok: bool) -> None:
+        """Queue one warning after SUMMARY_ALERT_AFTER_FAILURES failures in a row, and one note on recovery."""
+        with self._health_lock:
+            if ok:
+                self._consecutive_failures = 0
+                if self._alerted:
+                    self._alerted = False
+                    self._pending_alerts.append(f"🟢 Done summaries are working again on {self.summary_label}.")
+                return
+            self._consecutive_failures += 1
+            if self._alerted or self._consecutive_failures < SUMMARY_ALERT_AFTER_FAILURES:
+                return
+            self._alerted = True
+            then = (
+                f"Using backup {self.backup.summary_label} meanwhile."
+                if self.backup is not None
+                else "Done texts show the reply's last lines instead of a summary."
+            )
+            self._pending_alerts.append(
+                f"🟡 [P2] Done summaries on {self.summary_label} failed {self._consecutive_failures} times in a row. "
+                f"{then} Details: journalctl --user -u herdr-telegram"
+            )
+
+    def take_alerts(self) -> list[str]:
+        """Return and clear this backend's queued health alerts."""
+        with self._health_lock:
+            alerts, self._pending_alerts = self._pending_alerts, []
+        return alerts
+
+    def requeue_alerts(self, alerts: Sequence[str]) -> None:
+        """Put back alerts that could not be sent, ahead of any queued since."""
+        with self._health_lock:
+            self._pending_alerts[:0] = alerts
 
 
 class AgyFlashSummarizer(TurnSummarizer):
@@ -2943,8 +3026,12 @@ def format_done_message(
     cleaned_turn: str,
     digest: DigestSections | None = None,
     include_output: bool = True,
+    summary_failed: bool = False,
 ) -> str:
-    """Format a completed-turn Telegram notification using either a mobile digest or clean HTML."""
+    """Format a completed-turn Telegram notification using either a mobile digest or clean HTML.
+
+    With summary_failed (a summary was attempted and every backend failed), the clean HTML keeps only the
+    reply's last few lines, so an outage does not turn every Done text into a screen dump."""
     header = f"✅ <b>Done</b> · <b>{html.escape(strip_em_dashes(snap.header_label))}</b>"
     if not include_output:
         return header
@@ -2953,8 +3040,10 @@ def format_done_message(
     if digest is not None:
         body_html = _render_digest_sections_html(digest, max_chars=budget)
     else:
-        plain_budget = max(250, min(2400, budget - 300))
+        plain_budget = SUMMARY_FAILED_PLAIN_CHARS if summary_failed else max(250, min(2400, budget - 300))
         body_html = format_clean_html_body(cleaned_turn, max_plain_chars=plain_budget)
+        if summary_failed:
+            body_html = f"<i>Summary unavailable; the reply ends:</i>\n{body_html}"
         if len(body_html) > budget:
             fallback_pre = clean_terminal_output(cleaned_turn, max_chars=max(200, budget - 64))
             body_html = f"<pre>{html.escape(fallback_pre)}</pre>"
@@ -4487,16 +4576,54 @@ class BridgeDaemon:
         cache_key = (route.summary_provider, route.summary_model)
         cached = self._route_summarizers.get(cache_key)
         if cached is None:
-            cached = TurnSummarizer(
+            candidate = TurnSummarizer(
                 model=route.summary_model,
                 min_chars=self.summarizer.min_chars,
                 timeout_seconds=self.summarizer.timeout_seconds,
                 provider=route.summary_provider,
                 api_key=self._summary_api_key,
                 api_url=self._summary_api_url,
+                backup=self.summarizer.backup,
+            )
+            # Settings that resolve to a backend already in use share it, so its failures count once.
+            cached = next(
+                (
+                    s
+                    for s in (self.summarizer, self.summarizer.backup, *self._route_summarizers.values())
+                    if s is not None and s.summary_label == candidate.summary_label
+                ),
+                candidate,
             )
             self._route_summarizers[cache_key] = cached
         return cached
+
+    def _send_summary_alerts(self) -> None:
+        """Text the default chat any summarizer health alerts queued by the summary workers."""
+        backends: dict[int, TurnSummarizer] = {}
+        for summ in (self.summarizer, *self._route_summarizers.values()):
+            backends[id(summ)] = summ
+            if summ.backup is not None:
+                backends[id(summ.backup)] = summ.backup
+        tg_client, chat_id = self._channel_context(self.rule_engine.defaults.bot)
+        for summ in backends.values():
+            alerts = summ.take_alerts()
+            for i, text in enumerate(alerts):
+                if not chat_id:
+                    logger.warning("Summary health (no chat to text): %s", text)
+                    continue
+                try:
+                    tg_client.send_message(chat_id, html.escape(strip_em_dashes(text)))
+                    logger.warning("Summary health: %s", text)
+                except urllib.error.HTTPError as exc:
+                    if 400 <= exc.code < 500 and exc.code != 429:
+                        logger.warning("Dropped summary health alert (HTTP %s): %s", exc.code, text)
+                        continue
+                    summ.requeue_alerts(alerts[i:])
+                    return
+                except Exception as exc:
+                    logger.warning("Will retry summary health alert: %s", redact_secrets(str(exc)))
+                    summ.requeue_alerts(alerts[i:])
+                    return
 
     @staticmethod
     def _run_summarizer(summarizer: TurnSummarizer, cleaned_turn: str, extra_style: str) -> DigestSections | None:
@@ -4844,7 +4971,9 @@ class BridgeDaemon:
         is_all_green = bool(
             digest is not None and digest.checks and not digest.findings and not digest.attention and not has_pr_or_fix
         )
-        message_html = format_done_message(snap, cleaned_turn, digest=digest, include_output=True)
+        message_html = format_done_message(
+            snap, cleaned_turn, digest=digest, include_output=True, summary_failed=digest is None
+        )
         return SummaryJobResult(
             key=key,
             generation=generation,
@@ -4870,6 +4999,7 @@ class BridgeDaemon:
                     spec.cleaned_turn,
                     digest=None,
                     include_output=True,
+                    summary_failed=True,
                 )
                 res = SummaryJobResult(
                     key=spec.key,
@@ -4960,6 +5090,7 @@ class BridgeDaemon:
                 self.known_agents.pop(stale_key, None)
 
         self._drain_completed_summaries(snapshots)
+        self._send_summary_alerts()
 
         if any(cid for _, cid, _ in self.bot_channels.values()):
             for snap in snapshots.values():
@@ -7264,13 +7395,14 @@ class BridgeDaemon:
     def run_forever(self) -> None:
         bot_names = list(self.bot_channels.keys())
         logger.info(
-            "Starting Herdr Telegram bridge (chat_id=%s, bots=%s, routes=%s, idle_delay=%ss, blocked_delay=%ss, summary=%s, voice=%s)",
+            "Starting Herdr Telegram bridge (chat_id=%s, bots=%s, routes=%s, idle_delay=%ss, blocked_delay=%ss, summary=%s, summary_backup=%s, voice=%s)",
             self.chat_id or "<pairing-mode>",
             ",".join(bot_names),
             len(self.rule_engine.routes),
             self.rule_engine.defaults.idle_delay_seconds,
             self.rule_engine.defaults.blocked_delay_seconds,
             self.summarizer.summary_label,
+            self.summarizer.backup.summary_label if self.summarizer.backup is not None else "off",
             self.transcriber.voice_label,
         )
         self._sync_bot_commands()
@@ -7397,12 +7529,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return _fatal_config_exit()
 
+    summary_backup = (
+        TurnSummarizer(
+            model=cfg.summary_backup_model,
+            min_chars=cfg.summary_min_chars,
+            provider=cfg.summary_backup_provider,
+        )
+        if cfg.summary_backup_provider not in ("", "off")
+        else None
+    )
     summarizer = TurnSummarizer(
         model=defs.summary_model,
         min_chars=cfg.summary_min_chars,
         provider=defs.summary_provider,
         api_key=cfg.summary_api_key,
         api_url=cfg.summary_api_url,
+        backup=summary_backup,
     )
     transcriber = VoiceTranscriber(
         provider=cfg.voice_provider,

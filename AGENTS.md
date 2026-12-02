@@ -93,6 +93,8 @@ Configuration merges two files in `~/.config/herdr-telegram/` (override director
 | `read_lines` | `HERDR_READ_LINES` | `120` | Terminal scrollback lines returned by `/read` |
 | `summary_read_lines` | `HERDR_SUMMARY_READ_LINES` | `180` | Terminal lines inspected when extracting the last turn |
 | `summary_min_chars` | `HERDR_SUMMARY_MIN_CHARS` | `180` | Minimum turn length before calling `TurnSummarizer` |
+| `summary_backup_provider` | `HERDR_SUMMARY_BACKUP_PROVIDER` | `""` (off) | CLI summarizer (`claude`, `codex`, `gemini`, `agy`) retried with the same prompt when the main one fails; HTTP providers are rejected so `HERDR_SUMMARY_API_KEY` never reaches a second provider |
+| `summary_backup_model` | `HERDR_SUMMARY_BACKUP_MODEL` | `""` | Model for the backup summarizer (provider default when empty) |
 | `default_agent` | `HERDR_DEFAULT_AGENT` | `"claude"` | Default agent kind or custom `[agents.<alias>]` for `/spawn` |
 | `spawn_roots` | `HERDR_SPAWN_ROOTS` | Auto-discovered | Directories searched by `/spawn` (`:`-separated in env, list in TOML) |
 | `spawn_timeout_ms` | `HERDR_SPAWN_TIMEOUT_MS` | `30000` | Readiness timeout for `/spawn` (`3001..60000` ms) |
@@ -139,6 +141,7 @@ First matching `[[routes]]` rule wins (`match_workspaces`, `match_agents`, `matc
 
 ### Customizing Notification Formatting
 - Completion cards: `TurnSummarizer._build_prompt()`, `parse_digest_json()`, and `format_done_message()` in `herdr_telegram.py`.
+- Summarizer health: `TurnSummarizer._record_outcome()` queues one `🟡 [P2]` text after `SUMMARY_ALERT_AFTER_FAILURES` failures in a row and one `🟢` text on recovery, per backend; `BridgeDaemon._send_summary_alerts()` sends them to the default route's chat from the poll loop. When every backend fails, `format_done_message(summary_failed=True)` keeps only the reply's last `SUMMARY_FAILED_PLAIN_CHARS`.
 - Blocked prompt cards & option buttons: `extract_blocked_menu()`, `format_blocked_dialog_html()`, and `build_transition_keyboard()` in `herdr_telegram.py`.
 
 ---

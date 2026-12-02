@@ -426,6 +426,15 @@ def run_doctor(
                 via = bin_path or ht._redact_url_for_log(api_url)
                 label = f"{prov}:{mod}" if mod else prov
                 checks.append(DoctorCheck("summarizer", "ok", f"{label} ({via})"))
+        if cfg.summary_backup_provider not in ("", "off"):
+            b_prov, b_mod, b_bin, _, _ = ht.resolve_summary_backend(
+                provider=cfg.summary_backup_provider, model=cfg.summary_backup_model, env=effective_env
+            )
+            b_label = f"{b_prov}:{b_mod}" if b_mod else b_prov
+            if b_bin and shutil.which(b_bin, path=effective_env.get("PATH") or None):
+                checks.append(DoctorCheck("summary backup", "ok", f"{b_label} ({b_bin})"))
+            else:
+                checks.append(DoctorCheck("summary backup", "warn", f"{b_label}: {b_bin or 'binary'} not found"))
 
         # 6b. Voice transcription backend
         if cfg.voice_provider.lower() not in ht.SUPPORTED_VOICE_PROVIDERS:

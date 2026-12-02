@@ -187,6 +187,8 @@ class BridgeConfig:
     spawn_timeout_ms: int
     summary_api_key: str = ""
     summary_api_url: str = ""
+    summary_backup_provider: str = ""
+    summary_backup_model: str = ""
     voice_provider: str = "auto"
     voice_model: str = ""
     voice_api_key: str = ""
@@ -239,6 +241,17 @@ def load_bridge_config(
         raise ValueError("poll_interval, read_lines, and summary_read_lines must be positive")
     if summary_min_chars < 0:
         raise ValueError("summary_min_chars must be non-negative")
+    summary_backup_provider = (
+        str(_pick_raw(merged_env, "HERDR_SUMMARY_BACKUP_PROVIDER", bridge_tbl, "summary_backup_provider", ""))
+        .strip()
+        .lower()
+    )
+    summary_backup_model = str(
+        _pick_raw(merged_env, "HERDR_SUMMARY_BACKUP_MODEL", bridge_tbl, "summary_backup_model", "")
+    ).strip()
+    # CLI providers only: an HTTP backup would be sent the primary's HERDR_SUMMARY_API_KEY.
+    if summary_backup_provider not in ("", "off", "claude", "codex", "gemini", "agy"):
+        raise ValueError("summary_backup_provider must be off, claude, codex, gemini, or agy")
     if not (3001 <= spawn_timeout_ms <= 60000):
         raise ValueError("spawn_timeout_ms must be between 3001 and 60000")
 
@@ -484,6 +497,8 @@ def load_bridge_config(
         spawn_timeout_ms=spawn_timeout_ms,
         summary_api_key=merged_env.get("HERDR_SUMMARY_API_KEY", "").strip(),
         summary_api_url=merged_env.get("HERDR_SUMMARY_API_URL", "").strip(),
+        summary_backup_provider=summary_backup_provider,
+        summary_backup_model=summary_backup_model,
         voice_provider=voice_provider,
         voice_model=voice_model,
         voice_api_key=merged_env.get("HERDR_VOICE_API_KEY", "").strip(),

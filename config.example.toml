@@ -11,6 +11,10 @@ poll_interval = 2.0
 read_lines = 120
 summary_read_lines = 180
 summary_min_chars = 180
+# Backup summarizer, tried with the same prompt when the main one fails (a retired model, an outage).
+# CLI providers only: claude, codex, gemini or agy. The bridge texts you after 3 failures in a row.
+# summary_backup_provider = "codex"
+# summary_backup_model = "gpt-6-astra"
 default_agent = "claude"
 spawn_timeout_ms = 30000
 # spawn_roots = ["~/projects", "~/code"]

@@ -131,7 +131,7 @@ By default (`HERDR_SUMMARY_PROVIDER=auto`), it uses whichever CLI or API key you
 | :--- | :--- | :--- | :--- |
 | `auto` *(default)* | Probes `claude`, `codex`, `gemini`, `agy`, then env API keys, else `off` | Provider default | Zero config |
 | `claude` | `claude -p --setting-sources project --no-session-persistence --strict-mcp-config --tools ""` via stdin in empty temp dir | `haiku` | Existing Claude Code login or `ANTHROPIC_API_KEY` |
-| `codex` | `codex exec --ephemeral --sandbox read-only` via stdin in empty temp dir | Codex config default | Existing Codex login or `OPENAI_API_KEY` |
+| `codex` | `codex exec --ignore-user-config -c model_reasoning_effort="low" --ephemeral --sandbox read-only` via stdin in empty temp dir | Codex default model | Existing Codex login or `OPENAI_API_KEY` |
 | `gemini` | `gemini --approval-mode plan --admin-policy <deny-all.toml> -e none` via stdin in empty temp dir | `gemini-2.5-flash` | Existing Gemini CLI login or `GEMINI_API_KEY` |
 | `openai` | `POST /chat/completions` (`HERDR_SUMMARY_API_URL` supports OpenRouter/Groq/vLLM) | `gpt-4.1-mini` | `HERDR_SUMMARY_API_KEY` or `OPENAI_API_KEY` |
 | `ollama` | Local HTTP `http://127.0.0.1:11434/v1/chat/completions` | `llama3.2` | Local `ollama serve` |
@@ -141,6 +141,16 @@ By default (`HERDR_SUMMARY_PROVIDER=auto`), it uses whichever CLI or API key you
 | `off` | Disables LLM calls; formats terminal output directly as clean HTML | None | None |
 
 You can also use `provider:model` shorthand directly in `HERDR_SUMMARY_MODEL` (such as `HERDR_SUMMARY_MODEL=claude:haiku` or `HERDR_SUMMARY_MODEL=ollama:qwen2.5:7b`) or override `summary_provider` / `summary_model` per route in `config.toml`.
+
+**Backup summarizer.** Models get retired, and a dead summary model quietly turns every `Done` text into raw terminal output. Set a backup in `[bridge]` and the bridge retries the same prompt there when the main backend fails:
+
+```toml
+[bridge]
+summary_backup_provider = "codex"   # claude, codex, gemini or agy (CLI logins only, so no API key crosses providers)
+summary_backup_model = "gpt-6-astra"
+```
+
+After 3 failed summaries in a row on a backend, the bridge texts the default chat once (`🟡 [P2] Done summaries on ... failed 3 times in a row`) and once more when it recovers (`🟢`). If every backend fails, the `Done` text keeps only the reply's last few lines instead of the whole screen.
 
 ---
 
