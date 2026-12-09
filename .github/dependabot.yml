@@ -1,8 +1,14 @@
 version: 2
 updates:
+  # Supply-chain cooldown: Dependabot waits a week before proposing a fresh
+  # release, so a compromised version is usually yanked before it reaches us.
+  # This matters because the /jun patrol merges low-risk bumps without a
+  # human. Security updates ignore cooldown.
   # The bridge has no runtime dependencies (pyproject `dependencies = []`),
   # so only the pinned GitHub Actions in CI need watching.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
