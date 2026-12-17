@@ -1426,6 +1426,118 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             self.assertTrue(factory.done_replies_only)
             self.assertFalse(other.done_replies_only)
 
+    def test_skip_when_green_drops_green_digests_but_sends_findings_and_replies(self) -> None:
+        class StubSummarizer(TurnSummarizer):
+            def __init__(self) -> None:
+                super().__init__(provider="agy", model="gemini-2.5-flash", min_chars=10, binary="/bin/true")
+                self.findings: tuple[str, ...] = ()
+                self.done: tuple[str, ...] = ("**Pass 93:** Sites, repos and services all healthy.",)
+
+            def summarize(self, cleaned_turn: str, *, extra_style: str = "") -> DigestSections | None:
+                del cleaned_turn, extra_style
+                return DigestSections(done=self.done, checks=("Sites 12/12", "CI 6/6"), findings=self.findings)
+
+        def snap(status: str, seq: int) -> AgentSnapshot:
+            return make_snap(
+                pane_id="w50:p1", workspace_id="w50", workspace_label="jun-bot", status=status, state_change_seq=seq
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            herdr = FakeHerdr({"w50:p1": snap("working", 1)})
+            herdr.outputs["w50:p1"] = "Jun pass 93: no P1s and nothing new. Sites, repos and services are green."
+            tg = FakeTelegram()
+            stub = StubSummarizer()
+            route = RouteRule(
+                name="jun-bot",
+                match_workspaces=("jun-bot",),
+                idle_delay_seconds=0.0,
+                silent_when_green=True,
+                skip_when_green=True,
+            )
+            daemon = BridgeDaemon(
+                herdr=herdr,  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                clock=clock,
+                summarizer=stub,
+                rule_engine=RuleEngine(defaults=RouteDefaults(), routes=(route,)),
+                async_summaries=False,
+            )
+            try:
+                seq = 1
+
+                def finish_turn() -> dict[str, AgentSnapshot]:
+                    nonlocal seq
+                    herdr.snapshots["w50:p1"] = snap("working", seq + 1)
+                    daemon.poll_herdr_once()
+                    herdr.snapshots["w50:p1"] = snap("idle", seq + 2)
+                    seq += 2
+                    daemon.poll_herdr_once()
+                    clock.advance(5.0)
+                    return daemon.poll_herdr_once()
+
+                daemon.poll_herdr_once()
+                # An all-green routine pass is not sent, and is not sent later either.
+                finish_turn()
+                clock.advance(600.0)
+                daemon.poll_herdr_once()
+                self.assertEqual(tg.sent, [])
+
+                # A pass with a finding is sent, and it buzzes.
+                stub.findings = ("[P2] jun-alarms runs code 124h behind its repo",)
+                finish_turn()
+                self.assertEqual(len(tg.sent), 1)
+                self.assertFalse(tg.sent[0]["disable_notification"])
+
+                # A pass that merged something is sent even with no findings.
+                stub.findings = ()
+                stub.done = ("**Pass 94:** Merged big-brain#66 (Dependabot patch bump).",)
+                finish_turn()
+                self.assertEqual(len(tg.sent), 2)
+
+                # An all-green turn that answers a Telegram reply is still sent, and buzzes like any answer.
+                stub.done = ("**Pass 95:** Sites, repos and services all healthy.",)
+                snapshots = daemon.poll_herdr_once()
+                daemon.handle_update(
+                    {
+                        "update_id": 1,
+                        "message": {
+                            "message_id": 700,
+                            "date": time.time(),
+                            "chat": {"id": 777, "type": "private"},
+                            "from": {"id": 777},
+                            "text": "status?",
+                            "reply_to_message": {"message_id": tg.sent[-1]["message_id"]},
+                        },
+                    },
+                    snapshots,
+                    bot_role="default",
+                )
+                finish_turn()
+                done = [m for m in tg.sent[2:] if "<b>Done</b>" in m["text"]]
+                self.assertEqual(len(done), 1)
+                self.assertFalse(done[0]["disable_notification"])
+            finally:
+                daemon.close()
+
+    def test_skip_when_green_is_read_from_a_route_and_defaults_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            env_path = cfg_dir / "env"
+            env_path.write_text("TELEGRAM_BOT_TOKEN=111:tok\nTELEGRAM_CHAT_ID=777\n", encoding="utf-8")
+            toml_path = cfg_dir / "config.toml"
+            toml_path.write_text(
+                '[[routes]]\nname = "jun-bot"\nmatch_workspaces = ["jun-bot"]\nskip_when_green = true\n',
+                encoding="utf-8",
+            )
+            cfg = load_bridge_config(toml_path, env_path=env_path, environ={})
+            jun = cfg.rule_engine.resolve(make_snap("w1:p1", workspace_label="jun-bot"), available_bots={"default"})
+            other = cfg.rule_engine.resolve(make_snap("w2:p1", workspace_label="Upgrade"), available_bots={"default"})
+            self.assertTrue(jun.skip_when_green)
+            self.assertFalse(other.skip_when_green)
+
     def test_dynamic_blocked_buttons_numbered_4_options_and_prose_list_rejection(self) -> None:
         four_opt_dialog = (
             "────────────────────────────────────────────────────────────────────\n"

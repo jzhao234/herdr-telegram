@@ -5251,18 +5251,21 @@ class BridgeDaemon:
                         continue
 
                     fresh_route = self._route_for_snapshot(fresh_snap)
-                    keyboard = build_transition_keyboard("done", fresh_snap.pane_id)
-                    silent_green = bool(
-                        fresh_route.silent_when_green and tracked.prepared_all_green and not tracked.fast_track_done
-                    )
-                    outcome = self._deliver_alert(
-                        "done",
-                        fresh_snap,
-                        tracked.prepared_text,
-                        keyboard,
-                        disable_notification=silent_green,
-                    )
-                    if outcome in ("sent", "permanent_error"):
+                    routine_green = tracked.prepared_all_green and not tracked.fast_track_done
+                    if fresh_route.skip_when_green and routine_green:
+                        # An all-green routine digest is dropped, not sent: it stays in the pane.
+                        logger.info("Skipped all-green done notification for %s", fresh_snap.pane_id)
+                        outcome = "skipped"
+                    else:
+                        keyboard = build_transition_keyboard("done", fresh_snap.pane_id)
+                        outcome = self._deliver_alert(
+                            "done",
+                            fresh_snap,
+                            tracked.prepared_text,
+                            keyboard,
+                            disable_notification=bool(fresh_route.silent_when_green and routine_green),
+                        )
+                    if outcome in ("sent", "skipped", "permanent_error"):
                         tracked.notified_done_gen = tracked.generation
                         tracked.pending_kind = None
                         tracked.pending_seq = 0

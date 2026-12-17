@@ -46,6 +46,7 @@ idle_delay_seconds = 90
 blocked_delay_seconds = 30
 fast_track_replies = true
 silent_when_green = false
+skip_when_green = false  # true drops all-green digests instead of sending them silently
 hold_on_short_timers = true
 suppress_support_done = true
 done_replies_only = false
