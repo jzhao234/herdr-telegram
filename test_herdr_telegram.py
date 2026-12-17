@@ -1194,18 +1194,32 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             state_change_seq=1,
         )
         legacy_support = make_snap(pane_id="w31:p2", workspace_id="w31", name="ag-w31-p1")
+        # Current /cowork names: <cx|ag|cl>-review-<lead pane id>, in the lead's own workspace.
+        review_support = make_snap(pane_id="w32:p2", workspace_id="w32", name="cx-review-w32-p1")
+        review_support_agy = make_snap(pane_id="w32:p3", workspace_id="w32", name="AG-REVIEW-W32-P1")
+        # Only cowork's prefix plus a pane id counts: leads named "pr-review" or "cx-review-api" still report.
+        named_review_lead = make_snap(pane_id="w33:p1", workspace_id="w33", name="pr-review")
+        named_cx_review_lead = make_snap(pane_id="w34:p1", workspace_id="w34", name="cx-review-api")
         snaps = {
             "w22:p1": lead,
             "w22:p2": support,
             "w30:p1": explicit_lead,
             "w30:p2": sibling_worker,
             "w31:p2": legacy_support,
+            "w32:p2": review_support,
+            "w32:p3": review_support_agy,
+            "w33:p1": named_review_lead,
+            "w34:p1": named_cx_review_lead,
         }
         self.assertFalse(is_cowork_support(lead, snaps))
         self.assertTrue(is_cowork_support(support, snaps))
         self.assertFalse(is_cowork_support(explicit_lead, snaps))
         self.assertTrue(is_cowork_support(sibling_worker, snaps))
         self.assertTrue(is_cowork_support(legacy_support, snaps))
+        self.assertTrue(is_cowork_support(review_support, snaps))
+        self.assertTrue(is_cowork_support(review_support_agy, snaps))
+        self.assertFalse(is_cowork_support(named_review_lead, snaps))
+        self.assertFalse(is_cowork_support(named_cx_review_lead, snaps))
 
         with tempfile.TemporaryDirectory() as tmp:
             clock = FakeClock()

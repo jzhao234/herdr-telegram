@@ -266,8 +266,9 @@ DEFAULT_PROD_WORKSPACES = (
     "incident-response",
 )
 COWORK_LEAD_NAME_RE = re.compile(r"^[a-z0-9]+-lead(?:-[a-z0-9_-]+)?$", re.IGNORECASE)
+# /cowork reviewer names: "<x>-support-<pane>" and "cx-w4-p1" (older), "cx-review-w4-p1" (current).
 COWORK_SUPPORT_NAME_RE = re.compile(
-    r"^(?:[a-z0-9]+-support(?:-[a-z0-9_-]+)?|(?:cx|ag|cl)-w[0-9a-z]+-p[0-9a-z]+)$",
+    r"^(?:[a-z0-9]+-support(?:-[a-z0-9_-]+)?|(?:cx|ag|cl)-(?:review-)?w[0-9a-z]+-p[0-9a-z]+)$",
     re.IGNORECASE,
 )
 SUMMARY_DENY_SETTINGS_JSON = json.dumps(
