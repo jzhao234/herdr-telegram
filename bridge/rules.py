@@ -86,6 +86,7 @@ class RouteDefaults:
     blocked_delay_seconds: float = 30.0
     fast_track_replies: bool = True
     silent_when_green: bool = False
+    skip_when_green: bool = False
     hold_on_short_timers: bool = True
     suppress_support_done: bool = True
     done_replies_only: bool = False
@@ -109,6 +110,7 @@ class RouteRule:
     blocked_delay_seconds: float | None = None
     fast_track_replies: bool | None = None
     silent_when_green: bool | None = None
+    skip_when_green: bool | None = None
     hold_on_short_timers: bool | None = None
     suppress_support_done: bool | None = None
     done_replies_only: bool | None = None
@@ -147,6 +149,7 @@ class ResolvedRoute:
     blocked_delay_seconds: float
     fast_track_replies: bool
     silent_when_green: bool
+    skip_when_green: bool
     hold_on_short_timers: bool
     suppress_support_done: bool
     done_replies_only: bool
@@ -208,6 +211,9 @@ class RuleEngine:
                 matched.silent_when_green
                 if (matched and matched.silent_when_green is not None)
                 else d.silent_when_green
+            ),
+            skip_when_green=(
+                matched.skip_when_green if (matched and matched.skip_when_green is not None) else d.skip_when_green
             ),
             hold_on_short_timers=(
                 matched.hold_on_short_timers
