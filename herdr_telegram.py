@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -2323,10 +2324,16 @@ def _cli_binary_problem(binary: str) -> str:
         return "no binary was found"
     if os.sep not in binary:
         return "" if shutil.which(binary) else f"{binary} is not on PATH"
-    path = Path(binary)
-    if not path.is_file():
+    try:
+        mode = os.stat(binary).st_mode
+    except FileNotFoundError:
         return f"{binary} does not exist"
-    if not os.access(path, os.X_OK):
+    except OSError as exc:
+        # A folder on the way that the bridge can't read raises PermissionError, which must not stop startup.
+        return f"{binary} can't be read ({exc.strerror or type(exc).__name__})"
+    if not stat.S_ISREG(mode):
+        return f"{binary} is not a file"
+    if not os.access(binary, os.X_OK):
         return f"{binary} is not executable"
     return ""
 
@@ -4618,17 +4625,33 @@ class BridgeDaemon:
         return route.done_replies_only or (route.suppress_support_done and is_cowork_support(snap, snapshots))
 
     def _summarizer_for_route(self, route: ResolvedRoute) -> TurnSummarizer:
+        return self._summarizer_for(route.summary_provider, route.summary_model)
+
+    def check_summary_binaries(self) -> None:
+        """At startup, check the program of every summary backend a Done could use: the default, its
+        backup, and each route's own, so a missing one is texted before any summary needs it."""
         defs = self.rule_engine.defaults
-        if (route.summary_provider, route.summary_model) == (defs.summary_provider, defs.summary_model):
+        self.summarizer.check_binary()
+        if self.summarizer.backup is not None:
+            self.summarizer.backup.check_binary()
+        for rule in self.rule_engine.routes:
+            self._summarizer_for(
+                rule.summary_provider if rule.summary_provider is not None else defs.summary_provider,
+                rule.summary_model if rule.summary_model is not None else defs.summary_model,
+            )
+
+    def _summarizer_for(self, summary_provider: str, summary_model: str) -> TurnSummarizer:
+        defs = self.rule_engine.defaults
+        if (summary_provider, summary_model) == (defs.summary_provider, defs.summary_model):
             return self.summarizer
-        cache_key = (route.summary_provider, route.summary_model)
+        cache_key = (summary_provider, summary_model)
         cached = self._route_summarizers.get(cache_key)
         if cached is None:
             candidate = TurnSummarizer(
-                model=route.summary_model,
+                model=summary_model,
                 min_chars=self.summarizer.min_chars,
                 timeout_seconds=self.summarizer.timeout_seconds,
-                provider=route.summary_provider,
+                provider=summary_provider,
                 api_key=self._summary_api_key,
                 api_url=self._summary_api_url,
                 backup=self.summarizer.backup,
@@ -7458,9 +7481,7 @@ class BridgeDaemon:
             self.summarizer.backup.summary_label if self.summarizer.backup is not None else "off",
             self.transcriber.voice_label,
         )
-        self.summarizer.check_binary()
-        if self.summarizer.backup is not None:
-            self.summarizer.backup.check_binary()
+        self.check_summary_binaries()
         self._sync_bot_commands()
         try:
             while True:

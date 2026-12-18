@@ -6650,6 +6650,63 @@ class SummaryBackupTest(unittest.TestCase):
             finally:
                 daemon.close()
 
+    def test_cli_binary_problem_never_raises_on_an_unreadable_path(self) -> None:
+        with patch("os.stat", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(
+                _cli_binary_problem("/locked/dir/codex"), "/locked/dir/codex can't be read (Permission denied)"
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(_cli_binary_problem(tmp), f"{tmp} is not a file")
+
+    def test_daemon_startup_check_covers_route_backends_and_texts_what_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backup = TurnSummarizer(
+                provider="codex", model="gpt-6-astra", binary=str(Path(tmp) / "codex"), env={}, which_fn=lambda _: None
+            )
+            agy = Path(tmp) / "agy"
+            agy.write_text("#!/bin/sh\n", encoding="utf-8")
+            agy.chmod(0o755)
+            primary = TurnSummarizer(
+                provider="agy",
+                model="gemini-4-neon-medium",
+                binary=str(agy),
+                env={},
+                which_fn=lambda _: None,
+                backup=backup,
+            )
+            routes = (
+                RouteRule(name="plain", match_workspaces=("plain-*",)),
+                RouteRule(name="haiku", match_workspaces=("hk-*",), summary_provider="claude", summary_model="haiku"),
+            )
+            tg = FakeTelegram()
+            daemon = BridgeDaemon(
+                herdr=FakeHerdr({}),  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                summarizer=primary,
+                clock=FakeClock(),
+                rule_engine=RuleEngine(defaults=RouteDefaults(), routes=routes),
+            )
+            try:
+                checked: list[str] = []
+                real_check = TurnSummarizer.check_binary
+
+                def spy(summ: TurnSummarizer) -> bool:
+                    checked.append(summ.summary_label)
+                    return real_check(summ) if summ.provider != "claude" else True
+
+                with patch.object(TurnSummarizer, "check_binary", autospec=True, side_effect=spy):
+                    daemon.check_summary_binaries()
+                self.assertEqual(checked, ["agy:gemini-4-neon-medium", "codex:gpt-6-astra", "claude:haiku"])
+                daemon.poll_herdr_once()
+            finally:
+                daemon.close()
+        texts = [m["text"] for m in tg.sent]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("codex:gpt-6-astra can&#x27;t start", texts[0])
+        self.assertIn("codex does not exist", texts[0])
+
     def test_routes_resolving_to_the_default_backend_share_its_summarizer(self) -> None:
         primary, _ = self._pair()
         with tempfile.TemporaryDirectory() as tmp:
