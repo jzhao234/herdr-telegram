@@ -152,6 +152,8 @@ summary_backup_model = "gpt-6-astra"
 
 After 3 failed summaries in a row on a backend, the bridge texts the default chat once (`🟡 [P2] Done summaries on ... failed 3 times in a row`) and once more when it recovers (`🟢`). If every backend fails, the `Done` text keeps only the reply's last few lines instead of the whole screen.
 
+At startup the bridge also checks that each CLI backend's program exists and is executable (`CLAUDE_BIN`, `CODEX_BIN`, `GEMINI_BIN` or `AGY_BIN` when set, otherwise `PATH`). A missing one is texted once right away (`🟡 [P2] Done summaries on ... can't start`), so a moved install shows up before any summary fails.
+
 ---
 
 ## Optional Voice Notes (Offline Whisper or Cloud STT)

@@ -2317,6 +2317,20 @@ def _default_agy_binary() -> str:
     return _find_cli_binary("agy") or "/usr/bin/agy"
 
 
+def _cli_binary_problem(binary: str) -> str:
+    """Why a summary CLI binary can't be started, or "" when it can."""
+    if not binary:
+        return "no binary was found"
+    if os.sep not in binary:
+        return "" if shutil.which(binary) else f"{binary} is not on PATH"
+    path = Path(binary)
+    if not path.is_file():
+        return f"{binary} does not exist"
+    if not os.access(path, os.X_OK):
+        return f"{binary} is not executable"
+    return ""
+
+
 def _default_herdr_binary() -> str:
     found = shutil.which("herdr")
     if found:
@@ -2558,6 +2572,10 @@ class TurnSummarizer:
         self.provider = resolved_prov
         self.model = resolved_mod
         self.binary = resolved_bin
+        # The env var that chose this binary, so a startup alert can name what to fix.
+        override_var = _CLI_ENV_OVERRIDES.get(resolved_prov, "")
+        env_map = os.environ if env is None else env
+        self._binary_env_var = override_var if not binary and env_map.get(override_var, "").strip() else ""
         self.api_url = resolved_url
         self._api_key = resolved_key
         self.enabled = self.provider != "off"
@@ -2918,6 +2936,35 @@ class TurnSummarizer:
         """Put back alerts that could not be sent, ahead of any queued since."""
         with self._health_lock:
             self._pending_alerts[:0] = alerts
+
+    def check_binary(self) -> bool:
+        """At startup, queue one alert if this CLI backend's binary can't run, instead of after 3 failed turns.
+
+        Marks the backend as alerted, so the failures that follow don't alert again and the first
+        success (say, after a reinstall to the same path) sends the recovery note."""
+        if not self.enabled or self.provider not in CLI_SUMMARY_PROVIDERS:
+            return True
+        problem = _cli_binary_problem(self.binary)
+        if not problem:
+            return True
+        override_var = _CLI_ENV_OVERRIDES.get(self.provider, "")
+        if self._binary_env_var:
+            fix = (
+                f"{self._binary_env_var} in the bridge's service settings points there; "
+                "fix it, or remove it to use PATH."
+            )
+        else:
+            fix = f"Install {self.provider}, or set {override_var} to its path."
+        text = (
+            f"🟡 [P2] Done summaries on {self.summary_label} can't start: {problem}. {fix} "
+            "Details: journalctl --user -u herdr-telegram"
+        )
+        logger.warning("Summary binary check: %s", text)
+        with self._health_lock:
+            if not self._alerted:
+                self._alerted = True
+                self._pending_alerts.append(text)
+        return False
 
 
 class AgyFlashSummarizer(TurnSummarizer):
@@ -4595,6 +4642,8 @@ class BridgeDaemon:
                 ),
                 candidate,
             )
+            if cached is candidate:
+                candidate.check_binary()
             self._route_summarizers[cache_key] = cached
         return cached
 
@@ -7409,6 +7458,9 @@ class BridgeDaemon:
             self.summarizer.backup.summary_label if self.summarizer.backup is not None else "off",
             self.transcriber.voice_label,
         )
+        self.summarizer.check_binary()
+        if self.summarizer.backup is not None:
+            self.summarizer.backup.check_binary()
         self._sync_bot_commands()
         try:
             while True:
