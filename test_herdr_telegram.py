@@ -62,6 +62,8 @@ from herdr_telegram import (
     TelegramClient,
     TurnSummarizer,
     VoiceTranscriber,
+    _cli_binary_problem,
+    _find_cli_binary,
     _render_digest_sections_html,
     assign_channel_model_handles,
     assign_model_handles,
@@ -6563,6 +6565,161 @@ class SummaryBackupTest(unittest.TestCase):
                 self.assertEqual(len(tg.sent), 1)
             finally:
                 daemon.close()
+
+    def test_startup_check_alerts_once_when_the_env_override_points_at_a_missing_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gone = str(Path(tmp) / "codex")
+            backup = TurnSummarizer(
+                provider="codex", model="gpt-6-astra", min_chars=40, env={"CODEX_BIN": gone}, which_fn=lambda _: None
+            )
+            self.assertEqual(backup.binary, gone)
+            self.assertFalse(backup.check_binary())
+            alerts = backup.take_alerts()
+            self.assertEqual(len(alerts), 1)
+            self.assertIn(f"🟡 [P2] Done summaries on codex:gpt-6-astra can't start: {gone} does not exist.", alerts[0])
+            self.assertIn("CODEX_BIN in the bridge's service settings points there", alerts[0])
+            self.assertNotIn("\u2014", alerts[0])
+            # The failed turns that follow don't alert again; the first success after a reinstall reports recovery.
+            for _ in range(3):
+                backup._record_outcome(ok=False)
+            self.assertEqual(backup.take_alerts(), [])
+            backup._record_outcome(ok=True)
+            self.assertEqual(backup.take_alerts(), ["🟢 Done summaries are working again on codex:gpt-6-astra."])
+
+    def test_startup_check_without_an_override_says_to_install_or_set_the_path(self) -> None:
+        summ = TurnSummarizer(provider="codex", model="gpt-6-astra", env={}, which_fn=lambda _: None)
+        self.assertEqual(summ.binary, "/usr/bin/codex")
+        with patch("herdr_telegram._cli_binary_problem", return_value="/usr/bin/codex does not exist"):
+            self.assertFalse(summ.check_binary())
+        alerts = summ.take_alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("Install codex, or set CODEX_BIN to its path.", alerts[0])
+
+    def test_startup_check_passes_for_an_executable_and_flags_a_non_executable_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "agy"
+            binary.write_text("#!/bin/sh\n", encoding="utf-8")
+            binary.chmod(0o755)
+            summ = TurnSummarizer(provider="agy", binary=str(binary), env={}, which_fn=lambda _: None)
+            self.assertTrue(summ.check_binary())
+            self.assertEqual(summ.take_alerts(), [])
+            binary.chmod(0o644)
+            self.assertFalse(summ.check_binary())
+            alerts = summ.take_alerts()
+            self.assertEqual(len(alerts), 1)
+            self.assertIn(f"{binary} is not executable", alerts[0])
+            self.assertFalse(summ.check_binary())
+            self.assertEqual(summ.take_alerts(), [])
+
+    def test_cli_binary_problem_resolves_bare_names_on_path(self) -> None:
+        with patch("shutil.which", return_value="/usr/bin/codex"):
+            self.assertEqual(_cli_binary_problem("codex"), "")
+        with patch("shutil.which", return_value=None):
+            self.assertEqual(_cli_binary_problem("codex"), "codex is not on PATH")
+        self.assertEqual(_cli_binary_problem(""), "no binary was found")
+
+    def test_startup_check_skips_http_and_disabled_backends(self) -> None:
+        http_summ = TurnSummarizer(
+            provider="ollama", api_url="http://localhost:11434/api/chat", env={}, which_fn=lambda _: None
+        )
+        off = TurnSummarizer(provider="off", env={}, which_fn=lambda _: None)
+        self.assertTrue(http_summ.check_binary())
+        self.assertTrue(off.check_binary())
+        self.assertEqual(http_summ.take_alerts() + off.take_alerts(), [])
+
+    def test_a_new_route_backend_is_checked_once_and_shared_ones_are_not(self) -> None:
+        primary, backup = self._pair()
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = BridgeDaemon(
+                herdr=FakeHerdr({}),  # type: ignore[arg-type]
+                telegram=FakeTelegram(),  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                summarizer=primary,
+                clock=FakeClock(),
+            )
+            try:
+                base = daemon.rule_engine.resolve(make_snap())
+                with patch.object(TurnSummarizer, "check_binary", autospec=True, return_value=True) as check:
+                    shared = dataclasses.replace(base, summary_provider="codex", summary_model="gpt-6-astra")
+                    self.assertIs(daemon._summarizer_for_route(shared), backup)
+                    self.assertEqual(check.call_count, 0)
+                    fresh = dataclasses.replace(base, summary_provider="claude", summary_model="haiku")
+                    route_summ = daemon._summarizer_for_route(fresh)
+                    self.assertIs(daemon._summarizer_for_route(fresh), route_summ)
+                    self.assertEqual([c.args[0] for c in check.call_args_list], [route_summ])
+            finally:
+                daemon.close()
+
+    def test_cli_binary_problem_never_raises_on_an_unreadable_path(self) -> None:
+        with patch("os.stat", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(
+                _cli_binary_problem("/locked/dir/codex"), "/locked/dir/codex can't be read (Permission denied)"
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(_cli_binary_problem(tmp), f"{tmp} is not a file")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads folders whatever their mode")
+    def test_binary_lookup_skips_an_unreadable_fallback_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_bin = Path(tmp) / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            local_bin.chmod(0)
+            try:
+                with patch("pathlib.Path.home", return_value=Path(tmp)), patch("shutil.which", return_value=None):
+                    found = _find_cli_binary("codex", env={})
+            finally:
+                local_bin.chmod(0o755)
+        self.assertIn(found, ("", "/usr/local/bin/codex", "/opt/homebrew/bin/codex"))
+
+    def test_daemon_startup_check_covers_route_backends_and_texts_what_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backup = TurnSummarizer(
+                provider="codex", model="gpt-6-astra", binary=str(Path(tmp) / "codex"), env={}, which_fn=lambda _: None
+            )
+            agy = Path(tmp) / "agy"
+            agy.write_text("#!/bin/sh\n", encoding="utf-8")
+            agy.chmod(0o755)
+            primary = TurnSummarizer(
+                provider="agy",
+                model="gemini-4-neon-medium",
+                binary=str(agy),
+                env={},
+                which_fn=lambda _: None,
+                backup=backup,
+            )
+            routes = (
+                RouteRule(name="plain", match_workspaces=("plain-*",)),
+                RouteRule(name="haiku", match_workspaces=("hk-*",), summary_provider="claude", summary_model="haiku"),
+            )
+            tg = FakeTelegram()
+            daemon = BridgeDaemon(
+                herdr=FakeHerdr({}),  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                summarizer=primary,
+                clock=FakeClock(),
+                rule_engine=RuleEngine(defaults=RouteDefaults(), routes=routes),
+            )
+            try:
+                checked: list[str] = []
+                real_check = TurnSummarizer.check_binary
+
+                def spy(summ: TurnSummarizer) -> bool:
+                    checked.append(summ.summary_label)
+                    return real_check(summ) if summ.provider != "claude" else True
+
+                with patch.object(TurnSummarizer, "check_binary", autospec=True, side_effect=spy):
+                    daemon.check_summary_binaries()
+                self.assertEqual(checked, ["agy:gemini-4-neon-medium", "codex:gpt-6-astra", "claude:haiku"])
+                daemon.poll_herdr_once()
+            finally:
+                daemon.close()
+        texts = [m["text"] for m in tg.sent]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("codex:gpt-6-astra can&#x27;t start", texts[0])
+        self.assertIn("codex does not exist", texts[0])
 
     def test_routes_resolving_to_the_default_backend_share_its_summarizer(self) -> None:
         primary, _ = self._pair()
