@@ -2309,7 +2309,8 @@ def _find_cli_binary(
             Path("/opt/homebrew/bin") / name,
             Path("/usr/local/bin") / name,
         ):
-            if candidate.exists():
+            # os.path.exists, unlike Path.exists before Python 3.12, returns False on an unreadable folder.
+            if os.path.exists(candidate):
                 return str(candidate)
     return ""
 

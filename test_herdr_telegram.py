@@ -63,6 +63,7 @@ from herdr_telegram import (
     TurnSummarizer,
     VoiceTranscriber,
     _cli_binary_problem,
+    _find_cli_binary,
     _render_digest_sections_html,
     assign_channel_model_handles,
     assign_model_handles,
@@ -6657,6 +6658,19 @@ class SummaryBackupTest(unittest.TestCase):
             )
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(_cli_binary_problem(tmp), f"{tmp} is not a file")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads folders whatever their mode")
+    def test_binary_lookup_skips_an_unreadable_fallback_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_bin = Path(tmp) / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            local_bin.chmod(0)
+            try:
+                with patch("pathlib.Path.home", return_value=Path(tmp)), patch("shutil.which", return_value=None):
+                    found = _find_cli_binary("codex", env={})
+            finally:
+                local_bin.chmod(0o755)
+        self.assertIn(found, ("", "/usr/local/bin/codex", "/opt/homebrew/bin/codex"))
 
     def test_daemon_startup_check_covers_route_backends_and_texts_what_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
