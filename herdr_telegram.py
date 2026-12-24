@@ -2097,6 +2097,43 @@ def _clean_turn_lines(lines: Sequence[str]) -> str:
     return strip_em_dashes("\n".join(collapsed)).strip()
 
 
+QUIET_PASS_LINE_RE = re.compile(
+    r"^[A-Za-z][\w.-]*(?: [A-Za-z][\w.-]*){0,3} pass \d+"
+    r"(?:, \d{1,2}:\d{2}\s?[AP]M(?: [A-Z]{2,4})?)?: all green\.?$",
+    re.IGNORECASE,
+)
+
+
+TOOL_SUMMARY_SEGMENT_RE = re.compile(
+    r"^(?:ran|read|searched for|called|listed|wrote|edited|fetched|loaded|updated|created|found|used|queried)"
+    r" [\w ./:-]{1,60}$",
+    re.IGNORECASE,
+)
+
+
+def _is_tool_summary_line(line: str) -> bool:
+    """True for a TUI's collapsed tool activity line, such as "Searched for 2 patterns, ran 3 shell commands"."""
+    line = re.sub(r"\s*\(ctrl\+o to expand\)$", "", line, flags=re.IGNORECASE)
+    segments = [seg.strip() for seg in line.split(",")]
+    return all(seg and TOOL_SUMMARY_SEGMENT_RE.match(seg) for seg in segments)
+
+
+def is_quiet_pass_turn(cleaned_turn: str) -> bool:
+    """True when a turn is a patrol's whole all-green report and nothing else.
+
+    Patrols such as /jun and /foreman end a pass with nothing for the owner
+    on one line, "Jun pass 158, 3:30 PM ET: all green.". That is shorter than
+    the summarizer's minimum, so without this it would never be classified
+    as green and a skip_when_green route would text it. Every line before it
+    must be collapsed tool activity: any other text (a finding, a question, a
+    merge) means the turn is not quiet.
+    """
+    lines = [line.strip() for line in cleaned_turn.splitlines() if line.strip()]
+    if not lines or QUIET_PASS_LINE_RE.match(lines[-1]) is None:
+        return False
+    return all(_is_tool_summary_line(line) for line in lines[:-1])
+
+
 def extract_last_agent_turn(
     raw: str,
     agent_kind: str = "",
@@ -5042,7 +5079,7 @@ class BridgeDaemon:
             digest is not None
             and re.search(r"(?:[a-z0-9_-]+#\d+|\bPR\s*#?\d+\b|\bmerged\b|\bopened\s+PR\b)", " ".join(digest.done), re.I)
         )
-        is_all_green = bool(
+        is_all_green = is_quiet_pass_turn(cleaned_turn) or bool(
             digest is not None and digest.checks and not digest.findings and not digest.attention and not has_pr_or_fix
         )
         message_html = format_done_message(
@@ -5296,7 +5333,7 @@ class BridgeDaemon:
                                     include_output=True,
                                 )
                                 tracked.prepared_gen = tracked.generation
-                                tracked.prepared_all_green = False
+                                tracked.prepared_all_green = is_quiet_pass_turn(cleaned_turn)
 
                     try:
                         fresh_snapshots = self._enrich_snapshots(self.herdr.list_agents())

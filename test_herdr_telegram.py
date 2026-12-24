@@ -91,6 +91,7 @@ from herdr_telegram import (
     is_cowork_support,
     is_prod_snapshot,
     is_prod_workspace,
+    is_quiet_pass_turn,
     ordered_space_snapshots,
     parse_digest_json,
     parse_prod_workspaces,
@@ -1537,6 +1538,91 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
                 self.assertFalse(done[0]["disable_notification"])
             finally:
                 daemon.close()
+
+    def test_skip_when_green_drops_a_one_line_quiet_pass(self) -> None:
+        class NoCallSummarizer(TurnSummarizer):
+            def __init__(self) -> None:
+                super().__init__(provider="agy", model="gemini-2.5-flash", binary="/bin/true")
+
+            def summarize(self, cleaned_turn: str, *, extra_style: str = "") -> DigestSections | None:
+                raise AssertionError("a short turn must not be summarized")
+
+        def snap(status: str, seq: int) -> AgentSnapshot:
+            return make_snap(
+                pane_id="w51:p1", workspace_id="w51", workspace_label="jun-bot", status=status, state_change_seq=seq
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            herdr = FakeHerdr({"w51:p1": snap("working", 1)})
+            tg = FakeTelegram()
+            route = RouteRule(
+                name="jun-bot",
+                match_workspaces=("jun-bot",),
+                idle_delay_seconds=0.0,
+                skip_when_green=True,
+            )
+            daemon = BridgeDaemon(
+                herdr=herdr,  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                clock=clock,
+                summarizer=NoCallSummarizer(),
+                rule_engine=RuleEngine(defaults=RouteDefaults(), routes=(route,)),
+                async_summaries=False,
+            )
+            try:
+                seq = 1
+
+                def finish_turn(output: str) -> None:
+                    nonlocal seq
+                    herdr.outputs["w51:p1"] = output
+                    herdr.snapshots["w51:p1"] = snap("working", seq + 1)
+                    daemon.poll_herdr_once()
+                    herdr.snapshots["w51:p1"] = snap("idle", seq + 2)
+                    seq += 2
+                    daemon.poll_herdr_once()
+                    clock.advance(5.0)
+                    daemon.poll_herdr_once()
+
+                daemon.poll_herdr_once()
+                finish_turn("Jun pass 158, 3:30 PM ET: all green.")
+                clock.advance(600.0)
+                daemon.poll_herdr_once()
+                self.assertEqual(tg.sent, [])
+
+                # A short pass that is not a bare all-green line is still sent.
+                finish_turn("Jun pass 159, 6:30 PM ET: all green except the portal.")
+                self.assertEqual(len(tg.sent), 1)
+                finish_turn("Jun pass 160: [P1] portal down.")
+                self.assertEqual(len(tg.sent), 2)
+                # A short finding above an all-green line is still sent.
+                finish_turn("[P1] Portal down.\nJun pass 161, 9:30 PM ET: all green.")
+                self.assertEqual(len(tg.sent), 3)
+            finally:
+                daemon.close()
+
+    def test_is_quiet_pass_turn(self) -> None:
+        for text in (
+            "Jun pass 158, 3:30 PM ET: all green.",
+            "Searched for 2 patterns, ran 3 shell commands\n\nForeman pass 12, 9:00 AM EST: all green",
+            "  Ran 4 shell commands (ctrl+o to expand)\n\njun pass 7: All green.",
+        ):
+            self.assertTrue(is_quiet_pass_turn(text), text)
+        for text in (
+            "",
+            "Jun pass 158, 3:30 PM ET: all green.\nBut the portal is down.",
+            "Jun pass 158, 3:30 PM ET: all green except the portal.",
+            "Jun pass 158: P1 portal down: all green.",
+            "Everything is all green.",
+            "[P1] Portal down.\nJun pass 7: all green.",
+            "Restart the server?\nJun pass 7: all green.",
+            "Merged PR #8.\nJun pass 7: all green.",
+            "Ran 3 shell commands, merged PR #8\nJun pass 7: all green.",
+            "I opened a PR for retries.\nJun pass 7: all green.",
+        ):
+            self.assertFalse(is_quiet_pass_turn(text), text)
 
     def test_skip_when_green_is_read_from_a_route_and_defaults_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
