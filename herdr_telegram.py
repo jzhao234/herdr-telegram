@@ -2097,6 +2097,25 @@ def _clean_turn_lines(lines: Sequence[str]) -> str:
     return strip_em_dashes("\n".join(collapsed)).strip()
 
 
+QUIET_PASS_LINE_RE = re.compile(
+    r"^[A-Za-z][\w.-]*(?: [A-Za-z][\w.-]*){0,3} pass \d+"
+    r"(?:, \d{1,2}:\d{2}\s?[AP]M(?: [A-Z]{2,4})?)?: all green\.?$",
+    re.IGNORECASE,
+)
+
+
+def ends_with_quiet_pass_line(cleaned_turn: str) -> bool:
+    """True when the turn's last line is a patrol's whole all-green report.
+
+    Patrols such as /jun and /foreman end a pass with nothing for the owner
+    on one line, "Jun pass 158, 3:30 PM ET: all green.". That is shorter than
+    the summarizer's minimum, so without this it would never be classified
+    as green and a skip_when_green route would text it.
+    """
+    lines = [line.strip() for line in cleaned_turn.splitlines() if line.strip()]
+    return bool(lines) and QUIET_PASS_LINE_RE.match(lines[-1]) is not None
+
+
 def extract_last_agent_turn(
     raw: str,
     agent_kind: str = "",
@@ -5043,7 +5062,11 @@ class BridgeDaemon:
             and re.search(r"(?:[a-z0-9_-]+#\d+|\bPR\s*#?\d+\b|\bmerged\b|\bopened\s+PR\b)", " ".join(digest.done), re.I)
         )
         is_all_green = bool(
-            digest is not None and digest.checks and not digest.findings and not digest.attention and not has_pr_or_fix
+            digest is not None
+            and (digest.checks or ends_with_quiet_pass_line(cleaned_turn))
+            and not digest.findings
+            and not digest.attention
+            and not has_pr_or_fix
         )
         message_html = format_done_message(
             snap, cleaned_turn, digest=digest, include_output=True, summary_failed=digest is None
@@ -5296,7 +5319,7 @@ class BridgeDaemon:
                                     include_output=True,
                                 )
                                 tracked.prepared_gen = tracked.generation
-                                tracked.prepared_all_green = False
+                                tracked.prepared_all_green = ends_with_quiet_pass_line(cleaned_turn)
 
                     try:
                         fresh_snapshots = self._enrich_snapshots(self.herdr.list_agents())
