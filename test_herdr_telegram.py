@@ -77,7 +77,6 @@ from herdr_telegram import (
     detect_mid_workflow_hold_seconds,
     detect_pane_model,
     discover_spawn_repos,
-    ends_with_quiet_pass_line,
     extract_blocked_menu,
     extract_last_agent_turn,
     extract_spawn_picker_agent,
@@ -92,6 +91,7 @@ from herdr_telegram import (
     is_cowork_support,
     is_prod_snapshot,
     is_prod_workspace,
+    is_quiet_pass_turn,
     ordered_space_snapshots,
     parse_digest_json,
     parse_prod_workspaces,
@@ -1597,24 +1597,32 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
                 self.assertEqual(len(tg.sent), 1)
                 finish_turn("Jun pass 160: [P1] portal down.")
                 self.assertEqual(len(tg.sent), 2)
+                # A short finding above an all-green line is still sent.
+                finish_turn("[P1] Portal down.\nJun pass 161, 9:30 PM ET: all green.")
+                self.assertEqual(len(tg.sent), 3)
             finally:
                 daemon.close()
 
-    def test_ends_with_quiet_pass_line(self) -> None:
+    def test_is_quiet_pass_turn(self) -> None:
         for text in (
             "Jun pass 158, 3:30 PM ET: all green.",
-            "Ran 3 shell commands\n\nForeman pass 12, 9:00 AM EST: all green",
-            "jun pass 7: All green.",
+            "Searched for 2 patterns, ran 3 shell commands\n\nForeman pass 12, 9:00 AM EST: all green",
+            "  Ran 4 shell commands (ctrl+o to expand)\n\njun pass 7: All green.",
         ):
-            self.assertTrue(ends_with_quiet_pass_line(text), text)
+            self.assertTrue(is_quiet_pass_turn(text), text)
         for text in (
             "",
             "Jun pass 158, 3:30 PM ET: all green.\nBut the portal is down.",
             "Jun pass 158, 3:30 PM ET: all green except the portal.",
             "Jun pass 158: P1 portal down: all green.",
             "Everything is all green.",
+            "[P1] Portal down.\nJun pass 7: all green.",
+            "Restart the server?\nJun pass 7: all green.",
+            "Merged PR #8.\nJun pass 7: all green.",
+            "Ran 3 shell commands, merged PR #8\nJun pass 7: all green.",
+            "I opened a PR for retries.\nJun pass 7: all green.",
         ):
-            self.assertFalse(ends_with_quiet_pass_line(text), text)
+            self.assertFalse(is_quiet_pass_turn(text), text)
 
     def test_skip_when_green_is_read_from_a_route_and_defaults_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
