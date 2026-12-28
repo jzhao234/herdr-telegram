@@ -1780,6 +1780,46 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             raw = f"› go\n\n{prose}\n\n{green}"
             self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="codex")), raw)
 
+    def test_quiet_pass_after_expanded_ran_and_gh_pr_tool_lines(self) -> None:
+        green = "● Jun pass 192, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        # A "Ran (cmd)" line with the expand hint, and a CLI's lowercase "pr" subcommand, are tool chrome.
+        for tool in (
+            "● Ran (python3 sweep.py) (ctrl+o to expand)",
+            "● Running (npm test) (ctrl+o to expand)",
+            "✓ Ran gh pr list",
+            "✓ Ran gh pr checks 8",
+            "✓ Ran gh pr view 8 --json state",
+        ):
+            raw = f"❯ go\n\n{tool}\n\n{green}"
+            self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+            self.assertFalse(raw_turn_has_owner_marks(raw), raw)
+        # A PR, merge, revert, failure or question is still owner content, in prose or in a tool line.
+        for owner in (
+            "● PR #12 merged",
+            "● merged PR 31",
+            "● Opened PR for retries",
+            "✓ Ran gh pr merge 31 --squash",
+            "✓ Ran gh pr list (PR 31 failing)",
+            "✓ Ran gh pr view #12",
+            "✓ Ran git revert abc123",
+            "✓ Ran gh pr list?",
+            "● Ran (gh pr merge 31) (ctrl+o to expand)",
+            "● Ran (python3 sweep.py) (ctrl+o to expand) portal down",
+            "● Ran (python3 sweep.py) (one failed)",
+        ):
+            raw = f"❯ go\n\n{owner}\n\n{green}"
+            self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+        for mark in ("🔴 [P1] outage", "🟡 [P2] big-brain CI red", "📝 [Note] merges paused"):
+            for tool in ("● Ran (python3 sweep.py) (ctrl+o to expand)", "✓ Ran gh pr list"):
+                raw = f"❯ go\n\n{tool}\n\n● {mark}\n\n{green}"
+                self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+                self.assertTrue(raw_turn_has_owner_marks(raw), raw)
+            raw = f"❯ go\n\n✓ Ran gh pr list {mark}\n\n{green}"
+            self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+            self.assertTrue(raw_turn_has_owner_marks(raw), raw)
+        # Outside a tool line a lowercase "pr" still counts.
+        self.assertFalse(is_quiet_pass_turn("Jun pass 188, 09:30 ET: all green, nothing new\n🟢 pr awaiting review"))
+
     def test_skip_when_green_sends_a_pass_whose_raw_turn_has_a_mark(self) -> None:
         def snap(status: str, seq: int) -> AgentSnapshot:
             return make_snap(

@@ -1880,7 +1880,8 @@ _TOOL_ACTIVITY_DETAIL = r"\((?:ctrl\+o to expand|[^\s()]+)\)"
 _TOOL_ACTIVITY_BODY = rf"{_TOOL_ACTIVITY_SEGMENT}(?:, {_TOOL_ACTIVITY_SEGMENT})*(?:\s*{_TOOL_ACTIVITY_DETAIL})?\s*$"
 # A TUI's tool chrome line. After a tool result glyph ("✓ Ran npm test") any text is the tool's.
 # Agent prose is also bulleted with "●", so after "●" only the fixed shapes TUIs print count:
-# "● Ran 4 commands (ctrl+o to expand)", "● Ran (npm test)", '● Searched for "foo"', "● Listed tasks".
+# "● Ran 4 commands (ctrl+o to expand)", "● Ran (npm test) (ctrl+o to expand)", '● Searched for "foo"',
+# "● Listed tasks".
 _TOOL_RESULT_CHROME_RE = re.compile(
     r"^\s*[✓✔✗✘]\s+(?:"
     r"Read file|Edited file|Wrote file|Created file|Deleted file|"
@@ -1892,7 +1893,7 @@ _TOOL_RESULT_CHROME_RE = re.compile(
 _BULLET_TOOL_CHROME_RE = re.compile(
     rf"^\s*[●◦○]\s+(?:{_TOOL_ACTIVITY_BODY}|(?:"
     r"(?:Read|Edited|Wrote|Created|Deleted) file(?: \S+)?|"
-    r"(?:Ran|Running) ?\([^()\n]*\)|"
+    r"(?:Ran|Running) ?\([^()\n]*\)(?:\s*\(ctrl\+o to expand\))?|"
     r'Searched for (?:"[^"\n]*"|`[^`\n]*`)|'
     r"Listed (?:tasks|directory \S+)|"
     r"Scheduled \d+ (?:timers?|crons?)\b.*|"
@@ -1903,10 +1904,11 @@ _BULLET_TOOL_CHROME_RE = re.compile(
 # failure word. "no PRs waiting", "no merges" and "no errors" report a passed check, so a "no "
 # right before is allowed.
 _FINDING_MARK_RE = re.compile(r"[🔴🟡📝]|\[(?:P\d|Note)\]", re.IGNORECASE)
-_PR_WORD_RE = re.compile(
-    r"#\d+|/pull/\d+|(?<!no )\b(?:PRs?|PR\d+|pull requests?|merg\w*|revert\w*)\b",
-    re.IGNORECASE,
-)
+_PR_REF_RE = re.compile(r"#\d+|/pull/\d+|(?<!no )\b(?:pull requests?|merg\w*|revert\w*)\b", re.IGNORECASE)
+# "PR" itself. In prose any case counts ("opened a pr"). In a tool line's command only "PR" does:
+# a lowercase "pr" there is a CLI subcommand ("✓ Ran gh pr list"), and a merge or "#12" still counts.
+_PR_ABBREV_RE = re.compile(r"(?<!no )\b(?:PRs?|PR\d+)\b", re.IGNORECASE)
+_PR_ABBREV_CASED_RE = re.compile(r"(?<![Nn]o )\b(?:PRs?|PR\d+)\b")
 _FAILURE_WORD_RE = re.compile(
     r"(?<!no )\b(?:fail\w*|errors?|down|broken|crash\w*|timed out|timeouts?|unhealthy|warn\w*|stuck|red)\b",
     re.IGNORECASE,
@@ -1920,12 +1922,17 @@ _PROSE_COMMA_RE = re.compile(rf",\s+(?!{_TOOL_ACTIVITY_SEGMENT})")
 _PAREN_DETAIL_RE = re.compile(r"\([^()\n]*\)")
 
 
-def _has_owner_content(line: str) -> bool:
-    """True when a line holds something the owner should see: a question, a finding, a PR or merge, or a failure."""
+def _has_owner_content(line: str, *, tool_line: bool = False) -> bool:
+    """True when a line holds something the owner should see: a question, a finding, a PR or merge, or a failure.
+
+    ``tool_line`` marks a line already shaped as tool chrome, where only an upper-case "PR" counts.
+    """
+    pr_abbrev_re = _PR_ABBREV_CASED_RE if tool_line else _PR_ABBREV_RE
     return (
         "?" in line
         or _FINDING_MARK_RE.search(line) is not None
-        or _PR_WORD_RE.search(line) is not None
+        or _PR_REF_RE.search(line) is not None
+        or pr_abbrev_re.search(line) is not None
         or _FAILURE_WORD_RE.search(line) is not None
     )
 
@@ -1938,7 +1945,7 @@ def _is_tool_chrome_line(line: str) -> bool:
     """
     if _TOOL_RESULT_CHROME_RE.match(line) is None and _BULLET_TOOL_CHROME_RE.match(line) is None:
         return False
-    if _has_owner_content(line):
+    if _has_owner_content(line, tool_line=True):
         return False
     unquoted = _QUOTED_SPAN_RE.sub("", line)
     if _PROSE_MARK_RE.search(unquoted):
