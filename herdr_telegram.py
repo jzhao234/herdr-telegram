@@ -2049,18 +2049,25 @@ def _is_user_prompt_line(
     return False
 
 
+def _find_last_prompt_idx(lines: Sequence[str], custom_prefixes: tuple[str, ...] = ()) -> int | None:
+    """Index of the last user prompt line outside a code fence, or None."""
+    in_fence = False
+    last_prompt_idx: int | None = None
+    for idx, ln in enumerate(lines):
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and _is_user_prompt_line(lines, idx, custom_prefixes):
+            last_prompt_idx = idx
+    return last_prompt_idx
+
+
 def _extract_latest_turn_raw_lines(
     redacted: str,
     agent_kind: str = "",
     agent_registry: AgentRegistry | None = None,
-    *,
-    slice_wakeups: bool = True,
 ) -> list[str]:
-    """Slice redacted scrollback down to the raw lines (including tool traces) of the latest turn or cron/timer wakeup.
-
-    With slice_wakeups=False it stops at the user prompt boundary and keeps every
-    cron/timer wakeup after it.
-    """
+    """Slice redacted scrollback down to the raw lines (including tool traces) of the latest turn or cron/timer wakeup."""
     lines = [ln.rstrip() for ln in redacted.splitlines()]
     registry = agent_registry if agent_registry is not None else DEFAULT_AGENT_REGISTRY
     custom_prefixes = registry.prompt_prefixes_for(agent_kind) if agent_kind else ()
@@ -2074,14 +2081,7 @@ def _extract_latest_turn_raw_lines(
     if not lines:
         return []
 
-    in_fence = False
-    last_prompt_idx: int | None = None
-    for idx, ln in enumerate(lines):
-        if ln.lstrip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if not in_fence and _is_user_prompt_line(lines, idx, custom_prefixes):
-            last_prompt_idx = idx
+    last_prompt_idx = _find_last_prompt_idx(lines, custom_prefixes)
 
     is_agy_gt_prompt = False
     if last_prompt_idx is not None:
@@ -2112,7 +2112,7 @@ def _extract_latest_turn_raw_lines(
     # When driven by autonomous cron/timer/task wakeups (no user prompt in window, or a scheduled timer/cron ran),
     # slice at the last trace block that precedes final prose so hours of prior patrols are not merged together.
     has_scheduled_wakeup = any(re.search(r"\bScheduled\s+\d+\s+(?:timers?|crons?)\b", ln) for ln in lines)
-    if slice_wakeups and (last_prompt_idx is None or has_scheduled_wakeup):
+    if last_prompt_idx is None or has_scheduled_wakeup:
         in_fence = False
         saw_prose = False
         candidate_wakeup: int | None = None
@@ -2227,17 +2227,39 @@ def raw_turn_has_owner_marks(
 ) -> bool:
     """True when a 🔴, 🟡 or 📝 mark appears anywhere in the latest turn's raw text.
 
-    The check runs before wakeup slicing and tool chrome stripping, so a finding
-    the slicer cuts off still counts. Without a prompt in the window, a 🔴 line,
-    then a tool line, then an all-green status line is sliced at the tool line,
-    and the cleaned turn alone would read as a quiet pass. It reads the text
-    before secret redaction too, since redaction can swallow a mark ("token:
-    🔴 expired"); only a yes or no leaves this function.
+    It scans the untrimmed read from the line after the last user prompt to the
+    end, so no slicing the summary path does can hide a finding: not the
+    wakeup cut (a 🔴 line, then a tool line, then an all-green status line), not
+    the bottom chrome trim (a trailing "⠋ Checking 🔴 outage" spinner), and not
+    Agy's pasted-prompt skip (a "● 🔴 outage" line right after "> go"). Bottom
+    chrome is set aside only to find that prompt, so a draft in the input box
+    is not taken for it. Without a prompt, or with nothing after it, the whole
+    read counts. The cost is the noisy direction: a mark in a footer or an Agy
+    prompt makes that pass get texted. It reads the text before secret
+    redaction too, since redaction can swallow a mark ("token: 🔴 expired");
+    only a yes or no leaves this function.
     """
-    lines = _extract_latest_turn_raw_lines(
-        raw, agent_kind=agent_kind, agent_registry=agent_registry, slice_wakeups=False
-    )
-    return any(mark in line for line in lines for mark in OWNER_MARKS)
+    lines = [ln.rstrip() for ln in raw.splitlines()]
+    registry = agent_registry if agent_registry is not None else DEFAULT_AGENT_REGISTRY
+    custom_prefixes = registry.prompt_prefixes_for(agent_kind) if agent_kind else ()
+
+    end = len(lines)
+    while end > 0 and len(lines) - end < 20 and _is_bottom_tui_chrome(lines[end - 1], agent_kind, registry):
+        end -= 1
+    start = 0
+    while start < end and not lines[start].strip():
+        start += 1
+
+    scan: Sequence[str] = lines
+    prompt_idx = _find_last_prompt_idx(lines[start:end], custom_prefixes)
+    if prompt_idx is not None:
+        after_prompt = start + prompt_idx + 1
+        if any(
+            ln.strip() and not _HR_DIVIDER_RE.match(ln) and not _BOX_BORDER_ONLY_RE.match(ln)
+            for ln in lines[after_prompt:end]
+        ):
+            scan = lines[after_prompt:]
+    return any(mark in line for line in scan for mark in OWNER_MARKS)
 
 
 def extract_last_agent_turn(

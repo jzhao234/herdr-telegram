@@ -1749,6 +1749,28 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
         self.assertFalse(raw_turn_has_owner_marks(f"● 🔴 [P1] outage\n\n❯ go\n\n● Ran 2 commands\n\n{green}"))
         self.assertFalse(raw_turn_has_owner_marks(f"● Ran 2 commands\n\n{green}"))
 
+    def test_raw_turn_owner_mark_beats_bottom_chrome_trim(self) -> None:
+        green = "● Jun pass 192, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        # A trailing spinner line is bottom TUI chrome, so the summary path trims it.
+        raw = f"❯ go\n\n● Ran 2 commands\n\n{green}⠋ Checking 🔴 outage\n"
+        self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+        self.assertTrue(raw_turn_has_owner_marks(raw), raw)
+        # A real all-green pass under a footer with no mark still reads as quiet.
+        footer = "\n────────────────────────────────\n❯ \n────────────────────────────────\n  🤖 Opus 5.5 | ctx 12%\n"
+        raw = f"❯ go\n\n● Ran 2 commands\n\n{green}{footer}"
+        self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+        self.assertFalse(raw_turn_has_owner_marks(raw), raw)
+
+    def test_raw_turn_owner_mark_beats_agy_pasted_prompt_skip(self) -> None:
+        green = "● Jun pass 192, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        # After Agy's '> ' prompt, the summary path skips to the first blank line as a pasted prompt.
+        raw = f"────────────────────────────────\n> go\n● 🔴 outage\n\n{green}"
+        self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="agy")), raw)
+        self.assertTrue(raw_turn_has_owner_marks(raw, agent_kind="agy"), raw)
+        # The prompt line itself is the owner's text and does not count.
+        raw = f"────────────────────────────────\n> fix the 🔴 one\n\n{green}"
+        self.assertFalse(raw_turn_has_owner_marks(raw, agent_kind="agy"), raw)
+
     def test_skip_when_green_sends_a_pass_whose_raw_turn_has_a_mark(self) -> None:
         def snap(status: str, seq: int) -> AgentSnapshot:
             return make_snap(
