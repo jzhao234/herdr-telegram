@@ -97,6 +97,7 @@ from herdr_telegram import (
     parse_prod_workspaces,
     parse_slash_command,
     parse_spawn_args,
+    raw_turn_has_owner_marks,
     record_proactive_target,
     redact_secrets,
     resolve_reply_target,
@@ -1732,6 +1733,80 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
         ):
             turn = extract_last_agent_turn(f"❯ go\n\n● {prose}\n\n● Jun pass 7, 12:30 ET: all green, nothing new\n")
             self.assertFalse(is_quiet_pass_turn(turn), turn)
+
+    def test_raw_turn_owner_mark_beats_wakeup_slicing(self) -> None:
+        green = "● Jun pass 192, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        for mark in ("🔴 [P1] outage", "🟡 [P2] big-brain CI red", "📝 [Note] merges paused"):
+            # No prompt in the window: wakeup slicing cuts the turn at the tool line and drops the mark.
+            raw = f"● {mark}\n\n● Ran 2 commands\n\n{green}"
+            self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+            self.assertTrue(raw_turn_has_owner_marks(raw), raw)
+        # A mark before the latest user prompt belongs to an earlier turn.
+        self.assertFalse(raw_turn_has_owner_marks(f"● 🔴 [P1] outage\n\n❯ go\n\n● Ran 2 commands\n\n{green}"))
+        self.assertFalse(raw_turn_has_owner_marks(f"● Ran 2 commands\n\n{green}"))
+
+    def test_skip_when_green_sends_a_pass_whose_raw_turn_has_a_mark(self) -> None:
+        def snap(status: str, seq: int) -> AgentSnapshot:
+            return make_snap(
+                pane_id="w52:p1", workspace_id="w52", workspace_label="jun-bot", status=status, state_change_seq=seq
+            )
+
+        class ChecksOnlySummarizer(TurnSummarizer):
+            def __init__(self) -> None:
+                super().__init__(provider="agy", model="gemini-2.5-flash", binary="/bin/true")
+
+            def needs_llm(self, cleaned_turn: str) -> bool:
+                return "pass 300" in cleaned_turn
+
+            def summarize(self, cleaned_turn: str, *, extra_style: str = "") -> DigestSections | None:
+                return DigestSections(done=("Patrol pass.",), checks=("Sites 2/2",))
+
+        green = "● Jun pass {n}, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            herdr = FakeHerdr({"w52:p1": snap("working", 1)})
+            tg = FakeTelegram()
+            route = RouteRule(
+                name="jun-bot", match_workspaces=("jun-bot",), idle_delay_seconds=0.0, skip_when_green=True
+            )
+            daemon = BridgeDaemon(
+                herdr=herdr,  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                clock=clock,
+                summarizer=ChecksOnlySummarizer(),
+                rule_engine=RuleEngine(defaults=RouteDefaults(), routes=(route,)),
+                async_summaries=False,
+            )
+            try:
+                seq = 1
+
+                def finish_turn(output: str) -> None:
+                    nonlocal seq
+                    herdr.outputs["w52:p1"] = output
+                    herdr.snapshots["w52:p1"] = snap("working", seq + 1)
+                    daemon.poll_herdr_once()
+                    herdr.snapshots["w52:p1"] = snap("idle", seq + 2)
+                    seq += 2
+                    daemon.poll_herdr_once()
+                    clock.advance(5.0)
+                    daemon.poll_herdr_once()
+
+                daemon.poll_herdr_once()
+                # A genuine all-green pass is still dropped.
+                finish_turn("● Ran 2 commands\n\n" + green.format(n=200))
+                self.assertEqual(tg.sent, [])
+                for n, mark in enumerate(("🔴 [P1] outage", "🟡 [P2] big-brain CI red", "📝 [Note] merges paused")):
+                    finish_turn(f"● {mark}\n\n● Ran 2 commands\n\n" + green.format(n=201 + n))
+                    self.assertEqual(len(tg.sent), n + 1, mark)
+                # The summarizer's checks-only digest does not make a marked turn green either.
+                finish_turn("● 🔴 [P1] outage\n\n● Ran 2 commands\n\n" + green.format(n=300))
+                self.assertEqual(len(tg.sent), 4)
+                finish_turn("● Ran 2 commands\n\n" + green.format(n=300))
+                self.assertEqual(len(tg.sent), 4)
+            finally:
+                daemon.close()
 
     def test_skip_when_green_is_read_from_a_route_and_defaults_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

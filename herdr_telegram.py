@@ -2053,8 +2053,14 @@ def _extract_latest_turn_raw_lines(
     redacted: str,
     agent_kind: str = "",
     agent_registry: AgentRegistry | None = None,
+    *,
+    slice_wakeups: bool = True,
 ) -> list[str]:
-    """Slice redacted scrollback down to the raw lines (including tool traces) of the latest turn or cron/timer wakeup."""
+    """Slice redacted scrollback down to the raw lines (including tool traces) of the latest turn or cron/timer wakeup.
+
+    With slice_wakeups=False it stops at the user prompt boundary and keeps every
+    cron/timer wakeup after it.
+    """
     lines = [ln.rstrip() for ln in redacted.splitlines()]
     registry = agent_registry if agent_registry is not None else DEFAULT_AGENT_REGISTRY
     custom_prefixes = registry.prompt_prefixes_for(agent_kind) if agent_kind else ()
@@ -2106,7 +2112,7 @@ def _extract_latest_turn_raw_lines(
     # When driven by autonomous cron/timer/task wakeups (no user prompt in window, or a scheduled timer/cron ran),
     # slice at the last trace block that precedes final prose so hours of prior patrols are not merged together.
     has_scheduled_wakeup = any(re.search(r"\bScheduled\s+\d+\s+(?:timers?|crons?)\b", ln) for ln in lines)
-    if last_prompt_idx is None or has_scheduled_wakeup:
+    if slice_wakeups and (last_prompt_idx is None or has_scheduled_wakeup):
         in_fence = False
         saw_prose = False
         candidate_wakeup: int | None = None
@@ -2208,6 +2214,28 @@ def is_quiet_pass_turn(cleaned_turn: str) -> bool:
     return all(_is_tool_summary_line(line) for line in lines[:status_idx]) and all(
         _is_green_check_line(line) for line in lines[status_idx + 1 :]
     )
+
+
+OWNER_MARKS = ("🔴", "🟡", "📝")
+
+
+def raw_turn_has_owner_marks(
+    raw: str,
+    agent_kind: str = "",
+    *,
+    agent_registry: AgentRegistry | None = None,
+) -> bool:
+    """True when a 🔴, 🟡 or 📝 mark appears anywhere in the latest turn's raw text.
+
+    The check runs before wakeup slicing and tool chrome stripping, so a finding
+    the slicer cuts off still counts. Without a prompt in the window, a 🔴 line,
+    then a tool line, then an all-green status line is sliced at the tool line,
+    and the cleaned turn alone would read as a quiet pass.
+    """
+    lines = _extract_latest_turn_raw_lines(
+        redact_secrets(raw), agent_kind=agent_kind, agent_registry=agent_registry, slice_wakeups=False
+    )
+    return any(mark in line for line in lines for mark in OWNER_MARKS)
 
 
 def extract_last_agent_turn(
@@ -5147,6 +5175,8 @@ class BridgeDaemon:
         snap: AgentSnapshot,
         cleaned_turn: str,
         route: ResolvedRoute | None = None,
+        *,
+        raw_has_owner_marks: bool = False,
     ) -> SummaryJobResult:
         eff_route = route if route is not None else self._route_for_snapshot(snap)
         summarizer = self._summarizer_for_route(eff_route)
@@ -5158,7 +5188,9 @@ class BridgeDaemon:
         # A quiet pass line stands in for the checks list, but never overrides what the summarizer
         # found; it decides alone only when the summarizer gave nothing.
         is_quiet = is_quiet_pass_turn(cleaned_turn)
-        if digest is None:
+        if raw_has_owner_marks:
+            is_all_green = False
+        elif digest is None:
             is_all_green = is_quiet
         else:
             is_all_green = bool(
@@ -5375,6 +5407,11 @@ class BridgeDaemon:
                                 agent_kind=self._effective_agent_key(snap),
                                 agent_registry=self.agent_registry,
                             )
+                            raw_has_marks = raw_turn_has_owner_marks(
+                                raw_output,
+                                agent_kind=self._effective_agent_key(snap),
+                                agent_registry=self.agent_registry,
+                            )
                             route_summarizer = self._summarizer_for_route(route)
                             if route_summarizer.needs_llm(cleaned_turn):
                                 if self.async_summaries:
@@ -5390,6 +5427,7 @@ class BridgeDaemon:
                                             snap,
                                             cleaned_turn,
                                             route,
+                                            raw_has_owner_marks=raw_has_marks,
                                         )
                                         self._summary_futures.append(
                                             SummaryJobSpec(
@@ -5402,7 +5440,12 @@ class BridgeDaemon:
                                         )
                                     continue
                                 job_res = self._build_done_summary_job(
-                                    key, tracked.generation, snap, cleaned_turn, route
+                                    key,
+                                    tracked.generation,
+                                    snap,
+                                    cleaned_turn,
+                                    route,
+                                    raw_has_owner_marks=raw_has_marks,
                                 )
                                 tracked.prepared_text = job_res.message_html
                                 tracked.prepared_gen = tracked.generation
@@ -5415,7 +5458,7 @@ class BridgeDaemon:
                                     include_output=True,
                                 )
                                 tracked.prepared_gen = tracked.generation
-                                tracked.prepared_all_green = is_quiet_pass_turn(cleaned_turn)
+                                tracked.prepared_all_green = not raw_has_marks and is_quiet_pass_turn(cleaned_turn)
 
                     try:
                         fresh_snapshots = self._enrich_snapshots(self.herdr.list_agents())
