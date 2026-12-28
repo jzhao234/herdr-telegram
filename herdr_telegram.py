@@ -2232,9 +2232,9 @@ def raw_turn_has_owner_marks(
     wakeup cut (a 🔴 line, then a tool line, then an all-green status line), not
     the bottom chrome trim (a trailing "⠋ Checking 🔴 outage" spinner), and not
     Agy's pasted-prompt skip (a "● 🔴 outage" line right after "> go"). Bottom
-    chrome is set aside only to find that prompt, so a draft in the input box
-    is not taken for it. Without a prompt, or with nothing after it, the whole
-    read counts. The cost is the noisy direction: a mark in a footer or an Agy
+    chrome (status lines, an empty input box) is set aside only to find that
+    prompt, the same way the summary path finds it. Without a prompt, or with
+    nothing after it, the whole read counts. The cost is the noisy direction: a mark in a footer or an Agy
     prompt makes that pass get texted. It reads the text before secret
     redaction too, since redaction can swallow a mark ("token: 🔴 expired");
     only a yes or no leaves this function.
