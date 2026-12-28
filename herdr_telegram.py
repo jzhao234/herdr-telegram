@@ -1871,22 +1871,50 @@ _AGY_COLLAPSED_ACTIONS_RE = re.compile(r"^\s*…\s+\d+\s+more actions?\b.*$")
 _TOOL_ACTIVITY_SEGMENT = (
     r"(?i:ran|running|read|searched(?: for)?|called|listed|wrote|edited|fetched|explored|created|updated|loaded)"
     r" \d+ (?i:(?:shell |background )?commands?|files?|patterns?|director(?:y|ies)|(?:MCP )?tools?"
-    r"|memor(?:y|ies)|(?:sub)?agents?|tasks?|timers?|crons?|lines?|urls?|pages?|skills?|searches|quer(?:y|ies))"
+    r"|memor(?:y|ies)|(?:sub)?agents?|tasks?|timers?|crons?|lines?|urls?|pages?|skills?|search(?:es)?|quer(?:y|ies))"
 )
 # A whole collapsed tool activity line: comma-joined segments, then an optional "(...)" detail
 # such as "(ctrl+o to expand)" or "(herdr_telegram.py)".
 _TOOL_ACTIVITY_BODY = rf"{_TOOL_ACTIVITY_SEGMENT}(?:, {_TOOL_ACTIVITY_SEGMENT})*(?:\s*\(.*\))?\s*$"
 # A TUI's tool chrome line ("● Ran 4 commands", "✓ Ran npm test", "● Listed tasks"). Agent prose is
-# also bulleted with "●", so a line that reads as prose (a question mark, a sentence break, or a
-# sentence-ending stop) is never chrome: "● Ran checks. Restart the server?" is the agent talking.
+# also bulleted with "●", so _is_tool_chrome_line also checks that the line does not read as prose.
 _AGY_TOOL_CHROME_RE = re.compile(
-    r"^\s*[●✓✔✗✘◦○]\s+(?!.*\?)(?!.*[.!]\s+[A-Z])(?!.*[.!:]\s*$)(?:"
+    r"^\s*[●✓✔✗✘◦○]\s+(?:"
     r"Read file|Edited file|Wrote file|Created file|Deleted file|"
     r"Ran\b|Running\b|Searched\b|Explored\b|"
     r"Called \d+ MCP tools?\b|Listed\b|Scheduled \d+ (?:timers?|crons?)\b|"
     r"Updated task\b|Sent message\b|Invoked subagent\b"
     r").*$"
 )
+# What the owner must see wherever it appears: a finding marker, or a PR, merge or revert.
+# "no PRs waiting" and "no merges" report a passed check, so a "no " right before is allowed.
+_FINDING_MARK_RE = re.compile(r"[🔴🟡📝]")
+_PR_WORD_RE = re.compile(r"#\d+|(?<!no )\b(?:PRs?|PR\d+|pull requests?|merg\w*|revert\w*)\b", re.IGNORECASE)
+# Quoted search patterns and commands ('Searched for "ready?"'), which say nothing about prose.
+_QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|`[^`\n]*`')
+# Prose: a question, a sentence break, or a word ending in a stop ("Ran checks." but not "Ran ls .").
+_PROSE_MARK_RE = re.compile(r"\?|[.!]\s+[A-Z]|[^\s.][.!:]\s*$")
+# A comma that starts anything but another counted tool segment: "Ran checks, portal down".
+_PROSE_COMMA_RE = re.compile(rf",\s+(?!{_TOOL_ACTIVITY_SEGMENT})")
+_PAREN_DETAIL_RE = re.compile(r"\([^()\n]*\)")
+
+
+def _is_tool_chrome_line(line: str) -> bool:
+    """True for a TUI's tool chrome line that carries nothing the owner must read.
+
+    When in doubt the line is kept: a kept chrome line costs a noisier digest, a dropped
+    line of prose can hide a finding behind an all-green status line.
+    """
+    if _AGY_TOOL_CHROME_RE.match(line) is None:
+        return False
+    if _FINDING_MARK_RE.search(line) or _PR_WORD_RE.search(line):
+        return False
+    unquoted = _QUOTED_SPAN_RE.sub("", line)
+    if _PROSE_MARK_RE.search(unquoted):
+        return False
+    return _PROSE_COMMA_RE.search(_PAREN_DETAIL_RE.sub("", unquoted)) is None
+
+
 _SCHEDULED_TIMER_TRACE_RE = re.compile(
     r"\bScheduled\s+\d+\s+timers?\s*\(\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?)\b",
     re.IGNORECASE,
@@ -1964,7 +1992,7 @@ def _is_turn_trace_line(line: str) -> bool:
         or _TOOL_TRACE_RESULT_RE.match(line)
         or _AGY_THOUGHT_RE.match(line)
         or _AGY_COLLAPSED_ACTIONS_RE.match(line)
-        or _AGY_TOOL_CHROME_RE.match(line)
+        or _is_tool_chrome_line(line)
     )
 
 
@@ -2117,23 +2145,22 @@ QUIET_PASS_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _TOOL_ACTIVITY_LINE_RE = re.compile(rf"^{_TOOL_ACTIVITY_BODY}")
-# Anything in a 🟢 line that the owner should still see: a finding marker, a question, a PR or a merge.
-# "no PRs waiting" and "no merges" report a passed check, so a "no " right before is allowed.
-_GREEN_LINE_BLOCKER_RE = re.compile(
-    r"[🔴🟡📝?]|#\d+|(?<!no )\b(?:PRs?|pull requests?|merg\w*|revert\w*)\b",
-    re.IGNORECASE,
-)
+
+
+def _has_owner_content(line: str) -> bool:
+    """True when a line holds something the owner should still see: a finding marker, a question, a PR or a merge."""
+    return "?" in line or _FINDING_MARK_RE.search(line) is not None or _PR_WORD_RE.search(line) is not None
 
 
 def _is_tool_summary_line(line: str) -> bool:
     """True for a TUI's collapsed tool activity line, such as "Searched for 2 patterns, ran 3 shell commands"."""
     line = line.strip()
-    return "?" not in line and _TOOL_ACTIVITY_LINE_RE.match(line) is not None
+    return not _has_owner_content(line) and _TOOL_ACTIVITY_LINE_RE.match(line) is not None
 
 
 def _is_green_check_line(line: str) -> bool:
     """True for a patrol's 🟢 line that reports only passed checks, such as "🟢 Sites (2/2, SSL ok)"."""
-    return line.startswith("🟢") and _GREEN_LINE_BLOCKER_RE.search(line) is None
+    return line.startswith("🟢") and not _has_owner_content(line)
 
 
 def is_quiet_pass_turn(cleaned_turn: str) -> bool:

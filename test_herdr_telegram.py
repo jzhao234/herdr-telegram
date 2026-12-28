@@ -1635,6 +1635,8 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "🟢 Tick, doctor (31/31), test database, no errors, no stuck jobs",
             "Jun pass 190, 10:00 ET: all green\n🟢 Sites (2/2 up, SSL ok)\n🟢 big-brain CI + npm in sync",
             "Jun pass 191, 10:30 ET: all green, nothing new\n🟢 Opened 3 connections, no PRs waiting, no merges",
+            "Ran 1 search\nJun pass 7: all green.",
+            "Ran 2 searches, read 1 file (ctrl+o to expand)\nJun pass 7: all green.",
         ):
             self.assertTrue(is_quiet_pass_turn(text), text)
         for text in (
@@ -1668,6 +1670,11 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 PR awaiting review",
             "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites ok, pull request waiting",
             "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Tick ok, merges pending",
+            # A "(...)" detail on a tool activity line is checked like a 🟢 line.
+            "Ran 2 commands (merged PR #8)\nJun pass 7: all green.",
+            "Ran 2 commands (🔴 deploy failed)\nJun pass 7: all green.",
+            "Ran 2 commands (opened a pull request)\nJun pass 7: all green.",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 PR123 opened",
         ):
             self.assertFalse(is_quiet_pass_turn(text), text)
 
@@ -1679,6 +1686,10 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Listed the stale branches below.",
             "Called 2 MCP tools. Restart now?",
             "Ran npm test: 3 failures. Fix them?",
+            "Ran checks, 🟡 portal down",
+            "Ran checks, portal down",
+            "Ran 3 commands, the portal is down",
+            "Searched for 🔴 in the logs",
         ):
             turn = extract_last_agent_turn(f"❯ go\n\n● {prose}\n")
             self.assertEqual(turn, prose)
@@ -1695,9 +1706,18 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             '● Searched for "foo"',
             "● Listed directory /tmp",
             "● Called 3 MCP tools (monitoring/http_check)",
+            "● Ran 3 commands, read 2 files",
+            "✓ Ran ls .",
+            '● Searched for "ready?"',
+            "● Searched for `a. B`",
         ):
             turn = extract_last_agent_turn(f"❯ go\n\n{chrome}\n\n● Done.\n")
             self.assertEqual(turn, "Done.", chrome)
+
+    def test_quiet_line_never_hides_tool_prefixed_prose(self) -> None:
+        for prose in ("Ran checks, 🟡 portal down", "Ran checks, portal down"):
+            turn = extract_last_agent_turn(f"❯ go\n\n● {prose}\n\n● Jun pass 7, 12:30 ET: all green, nothing new\n")
+            self.assertFalse(is_quiet_pass_turn(turn), turn)
 
     def test_skip_when_green_is_read_from_a_route_and_defaults_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
