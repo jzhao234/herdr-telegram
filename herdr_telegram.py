@@ -1865,11 +1865,23 @@ _TOOL_TRACE_RESULT_RE = re.compile(
 _AGY_THOUGHT_RE = re.compile(r"^\s*[○▸▾]\s+Thought\b.*$")
 _AGY_ENTRY_THOUGHT_RE = re.compile(r"^\s*○\s+Thought\b.*$")
 _AGY_COLLAPSED_ACTIONS_RE = re.compile(r"^\s*…\s+\d+\s+more actions?\b.*$")
+# One counted segment of a TUI's collapsed tool activity, such as "ran 3 shell commands" or
+# "Searched for 2 patterns". The noun must be a kind of tool output, so prose that merely starts
+# with one of these verbs ("Found 2 failing checks", "Ran checks. Restart the server?") is not one.
+_TOOL_ACTIVITY_SEGMENT = (
+    r"(?i:ran|running|read|searched(?: for)?|called|listed|wrote|edited|fetched|explored|created|updated|loaded)"
+    r" \d+ (?i:(?:shell |background )?commands?|files?|patterns?|director(?:y|ies)|(?:MCP )?tools?"
+    r"|memor(?:y|ies)|(?:sub)?agents?|tasks?|timers?|crons?|lines?|urls?|pages?|skills?|searches|quer(?:y|ies))"
+)
+# A whole collapsed tool activity line: comma-joined segments, then an optional "(...)" detail
+# such as "(ctrl+o to expand)" or "(herdr_telegram.py)".
+_TOOL_ACTIVITY_BODY = rf"{_TOOL_ACTIVITY_SEGMENT}(?:, {_TOOL_ACTIVITY_SEGMENT})*(?:\s*\(.*\))?\s*$"
 _AGY_TOOL_CHROME_RE = re.compile(
     r"^\s*[●✓✔✗✘◦○]\s+(?:"
     r"Read file|Edited file|Wrote file|Created file|Deleted file|"
-    r"Ran\b|Running\b|Searched\b|Explored\b|"
-    r"Called \d+ MCP tools?\b|Listed\b|Scheduled \d+ (?:timers?|crons?)\b|"
+    r"(?:Ran|Running) \(.*\)(?:\s*\(ctrl\+o to expand\))?\s*$|"
+    rf"{_TOOL_ACTIVITY_BODY}|Listed tasks?\s*$|"
+    r"Called \d+ MCP tools?\b|Scheduled \d+ (?:timers?|crons?)\b|"
     r"Updated task\b|Sent message\b|Invoked subagent\b"
     r").*$"
 )
@@ -2099,39 +2111,46 @@ def _clean_turn_lines(lines: Sequence[str]) -> str:
 
 QUIET_PASS_LINE_RE = re.compile(
     r"^[A-Za-z][\w.-]*(?: [A-Za-z][\w.-]*){0,3} pass \d+"
-    r"(?:, \d{1,2}:\d{2}\s?[AP]M(?: [A-Z]{2,4})?)?: all green\.?$",
+    r"(?:, \d{1,2}:\d{2}(?:\s?[AP]M)?(?: [A-Z]{2,4})?)?: all green(?:,? nothing new)?\.?$",
     re.IGNORECASE,
 )
-
-
-TOOL_SUMMARY_SEGMENT_RE = re.compile(
-    r"^(?:ran|read|searched for|called|listed|wrote|edited|fetched|loaded|updated|created|found|used|queried)"
-    r" [\w ./:-]{1,60}$",
+_TOOL_ACTIVITY_LINE_RE = re.compile(rf"^{_TOOL_ACTIVITY_BODY}")
+# Anything in a 🟢 line that the owner should still see: a finding marker, a question, a PR or a merge.
+_GREEN_LINE_BLOCKER_RE = re.compile(
+    r"[🔴🟡📝?]|#\d+|\bPR\s*#?\d+\b|\b(?:merg(?:e|ed|ing)|opened|reverted|revert)\b",
     re.IGNORECASE,
 )
 
 
 def _is_tool_summary_line(line: str) -> bool:
     """True for a TUI's collapsed tool activity line, such as "Searched for 2 patterns, ran 3 shell commands"."""
-    line = re.sub(r"\s*\(ctrl\+o to expand\)$", "", line, flags=re.IGNORECASE)
-    segments = [seg.strip() for seg in line.split(",")]
-    return all(seg and TOOL_SUMMARY_SEGMENT_RE.match(seg) for seg in segments)
+    return _TOOL_ACTIVITY_LINE_RE.match(line.strip()) is not None
+
+
+def _is_green_check_line(line: str) -> bool:
+    """True for a patrol's 🟢 line that reports only passed checks, such as "🟢 Sites (2/2, SSL ok)"."""
+    return line.startswith("🟢") and _GREEN_LINE_BLOCKER_RE.search(line) is None
 
 
 def is_quiet_pass_turn(cleaned_turn: str) -> bool:
     """True when a turn is a patrol's whole all-green report and nothing else.
 
     Patrols such as /jun and /foreman end a pass with nothing for the owner
-    on one line, "Jun pass 158, 3:30 PM ET: all green.". That is shorter than
-    the summarizer's minimum, so without this it would never be classified
-    as green and a skip_when_green route would text it. Every line before it
-    must be collapsed tool activity: any other text (a finding, a question, a
-    merge) means the turn is not quiet.
+    as a status line, "Jun pass 188, 09:30 ET: all green, nothing new",
+    optionally followed by 🟢 lines of passed checks. That is shorter than the
+    summarizer's minimum, so without this it would never be classified as
+    green and a skip_when_green route would text it. Every line before the
+    status line must be collapsed tool activity and every line after it a 🟢
+    line with no finding, question, PR or merge: anything else means the
+    turn is not quiet.
     """
     lines = [line.strip() for line in cleaned_turn.splitlines() if line.strip()]
-    if not lines or QUIET_PASS_LINE_RE.match(lines[-1]) is None:
+    status_idx = next((i for i, line in enumerate(lines) if QUIET_PASS_LINE_RE.match(line)), None)
+    if status_idx is None:
         return False
-    return all(_is_tool_summary_line(line) for line in lines[:-1])
+    return all(_is_tool_summary_line(line) for line in lines[:status_idx]) and all(
+        _is_green_check_line(line) for line in lines[status_idx + 1 :]
+    )
 
 
 def extract_last_agent_turn(

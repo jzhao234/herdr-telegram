@@ -1600,6 +1600,15 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
                 # A short finding above an all-green line is still sent.
                 finish_turn("[P1] Portal down.\nJun pass 161, 9:30 PM ET: all green.")
                 self.assertEqual(len(tg.sent), 3)
+                # The two-line quiet pass the /jun and /foreman skills end with is dropped.
+                finish_turn(
+                    "● Jun pass 188, 09:30 ET: all green, nothing new\n"
+                    "  🟢 Sites (2/2, SSL ok), services (7/7), repos, no PRs waiting"
+                )
+                self.assertEqual(len(tg.sent), 3)
+                # A question hidden behind a word that names a tool is still sent.
+                finish_turn("● Ran checks. Restart the server?\n\n● Jun pass 189, 12:30 ET: all green, nothing new")
+                self.assertEqual(len(tg.sent), 4)
             finally:
                 daemon.close()
 
@@ -1608,6 +1617,13 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Jun pass 158, 3:30 PM ET: all green.",
             "Searched for 2 patterns, ran 3 shell commands\n\nForeman pass 12, 9:00 AM EST: all green",
             "  Ran 4 shell commands (ctrl+o to expand)\n\njun pass 7: All green.",
+            "Read 1 file, listed 2 directories, called 3 MCP tools\nJun pass 7, 3:30 PM ET: all green.",
+            # The /jun and /foreman quiet pass: the status line, then 🟢 lines.
+            "Jun pass 188, 09:30 ET: all green, nothing new\n"
+            "🟢 Sites (2/2, SSL ok), services (7/7), repos, no PRs waiting",
+            "Foreman pass 41, 21:00 ET: all green, nothing new\n"
+            "🟢 Tick, doctor (31/31), test database, no errors, no stuck jobs",
+            "Jun pass 190, 10:00 ET: all green\n🟢 Sites (2/2 up, SSL ok)\n🟢 big-brain CI + npm in sync",
         ):
             self.assertTrue(is_quiet_pass_turn(text), text)
         for text in (
@@ -1621,8 +1637,46 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Merged PR #8.\nJun pass 7: all green.",
             "Ran 3 shell commands, merged PR #8\nJun pass 7: all green.",
             "I opened a PR for retries.\nJun pass 7: all green.",
+            # Prose that starts with a tool verb is not collapsed tool activity.
+            "Found 2 failing checks on main\nJun pass 7: all green.",
+            "Read the deploy log, it shows a 500\nJun pass 7: all green.",
+            "Updated the portal config\nJun pass 7: all green.",
+            "Ran checks\nJun pass 7: all green.",
+            # Anything for the owner after the status line.
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🔴 [P1] portal down (HTTP 500)",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟡 [P2] big-brain CI red",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n📝 [Note] merges paused until Friday",
+            "Jun pass 188, 09:30 ET: all green, nothing new\nMerged portfolio #31 (deps bump).",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites (2/2), merged portfolio #31",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites ok, PR #12 waiting on CI",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites ok. Restart the bridge?",
+            "Jun pass 188, 09:30 ET: all green, nothing new\nRestart the bridge?",
+            "Jun pass 188, 09:30 ET: all green, but the portal is slow\n🟢 Sites (2/2)",
+            "🟢 Sites (2/2)\nJun pass 188, 09:30 ET: all green, nothing new",
         ):
             self.assertFalse(is_quiet_pass_turn(text), text)
+
+    def test_cleaned_turn_keeps_prose_that_starts_with_a_tool_verb(self) -> None:
+        for prose in (
+            "Ran checks. Restart the server?",
+            "Running low on disk: 2 GB left.",
+            "Searched everywhere; the token is gone.",
+            "Listed the stale branches below.",
+        ):
+            turn = extract_last_agent_turn(f"❯ go\n\n● {prose}\n")
+            self.assertEqual(turn, prose)
+        # Real collapsed tool activity is still dropped.
+        for chrome in (
+            "● Ran 4 commands (ctrl+o to expand)",
+            "● Ran (python3 sweep.py)",
+            "● Running (npm test)",
+            "● Searched for 2 patterns (ctrl+o to expand)",
+            "● Explored 1 file (herdr_telegram.py)",
+            "● Listed tasks",
+            "● Listed 3 directories",
+        ):
+            turn = extract_last_agent_turn(f"❯ go\n\n{chrome}\n\n● Done.\n")
+            self.assertEqual(turn, "Done.", chrome)
 
     def test_skip_when_green_is_read_from_a_route_and_defaults_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
