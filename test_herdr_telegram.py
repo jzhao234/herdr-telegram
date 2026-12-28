@@ -1508,6 +1508,16 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
                 self.assertEqual(len(tg.sent), 1)
                 self.assertFalse(tg.sent[0]["disable_notification"])
 
+                # A quiet-shaped pass is still sent when the summarizer finds something in it.
+                herdr.outputs["w50:p1"] = (
+                    "Jun pass 93, 09:30 ET: all green, nothing new\n"
+                    "🟢 Sites (2/2, SSL ok), services (7/7), repos, no PRs waiting, portal p95 at 4.2s"
+                )
+                finish_turn()
+                self.assertEqual(len(tg.sent), 2)
+                herdr.outputs["w50:p1"] = "Jun pass 93: no P1s and nothing new. Sites, repos and services are green."
+                tg.sent.pop()
+
                 # A pass that merged something is sent even with no findings.
                 stub.findings = ()
                 stub.done = ("**Pass 94:** Merged big-brain#66 (Dependabot patch bump).",)
@@ -1624,6 +1634,7 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Foreman pass 41, 21:00 ET: all green, nothing new\n"
             "🟢 Tick, doctor (31/31), test database, no errors, no stuck jobs",
             "Jun pass 190, 10:00 ET: all green\n🟢 Sites (2/2 up, SSL ok)\n🟢 big-brain CI + npm in sync",
+            "Jun pass 191, 10:30 ET: all green, nothing new\n🟢 Opened 3 connections, no PRs waiting, no merges",
         ):
             self.assertTrue(is_quiet_pass_turn(text), text)
         for text in (
@@ -1653,6 +1664,10 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Jun pass 188, 09:30 ET: all green, nothing new\nRestart the bridge?",
             "Jun pass 188, 09:30 ET: all green, but the portal is slow\n🟢 Sites (2/2)",
             "🟢 Sites (2/2)\nJun pass 188, 09:30 ET: all green, nothing new",
+            "Ran 2 commands (restart now?)\nJun pass 7: all green.",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 PR awaiting review",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites ok, pull request waiting",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Tick ok, merges pending",
         ):
             self.assertFalse(is_quiet_pass_turn(text), text)
 
@@ -1662,6 +1677,8 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Running low on disk: 2 GB left.",
             "Searched everywhere; the token is gone.",
             "Listed the stale branches below.",
+            "Called 2 MCP tools. Restart now?",
+            "Ran npm test: 3 failures. Fix them?",
         ):
             turn = extract_last_agent_turn(f"❯ go\n\n● {prose}\n")
             self.assertEqual(turn, prose)
@@ -1674,6 +1691,10 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "● Explored 1 file (herdr_telegram.py)",
             "● Listed tasks",
             "● Listed 3 directories",
+            "✓ Ran npm test",
+            '● Searched for "foo"',
+            "● Listed directory /tmp",
+            "● Called 3 MCP tools (monitoring/http_check)",
         ):
             turn = extract_last_agent_turn(f"❯ go\n\n{chrome}\n\n● Done.\n")
             self.assertEqual(turn, "Done.", chrome)

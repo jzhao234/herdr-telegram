@@ -1867,7 +1867,7 @@ _AGY_ENTRY_THOUGHT_RE = re.compile(r"^\s*○\s+Thought\b.*$")
 _AGY_COLLAPSED_ACTIONS_RE = re.compile(r"^\s*…\s+\d+\s+more actions?\b.*$")
 # One counted segment of a TUI's collapsed tool activity, such as "ran 3 shell commands" or
 # "Searched for 2 patterns". The noun must be a kind of tool output, so prose that merely starts
-# with one of these verbs ("Found 2 failing checks", "Ran checks. Restart the server?") is not one.
+# with one of these verbs ("Found 2 failing checks", "Updated the portal config") is not one.
 _TOOL_ACTIVITY_SEGMENT = (
     r"(?i:ran|running|read|searched(?: for)?|called|listed|wrote|edited|fetched|explored|created|updated|loaded)"
     r" \d+ (?i:(?:shell |background )?commands?|files?|patterns?|director(?:y|ies)|(?:MCP )?tools?"
@@ -1876,12 +1876,14 @@ _TOOL_ACTIVITY_SEGMENT = (
 # A whole collapsed tool activity line: comma-joined segments, then an optional "(...)" detail
 # such as "(ctrl+o to expand)" or "(herdr_telegram.py)".
 _TOOL_ACTIVITY_BODY = rf"{_TOOL_ACTIVITY_SEGMENT}(?:, {_TOOL_ACTIVITY_SEGMENT})*(?:\s*\(.*\))?\s*$"
+# A TUI's tool chrome line ("● Ran 4 commands", "✓ Ran npm test", "● Listed tasks"). Agent prose is
+# also bulleted with "●", so a line that reads as prose (a question mark, a sentence break, or a
+# sentence-ending stop) is never chrome: "● Ran checks. Restart the server?" is the agent talking.
 _AGY_TOOL_CHROME_RE = re.compile(
-    r"^\s*[●✓✔✗✘◦○]\s+(?:"
+    r"^\s*[●✓✔✗✘◦○]\s+(?!.*\?)(?!.*[.!]\s+[A-Z])(?!.*[.!:]\s*$)(?:"
     r"Read file|Edited file|Wrote file|Created file|Deleted file|"
-    r"(?:Ran|Running) \(.*\)(?:\s*\(ctrl\+o to expand\))?\s*$|"
-    rf"{_TOOL_ACTIVITY_BODY}|Listed tasks?\s*$|"
-    r"Called \d+ MCP tools?\b|Scheduled \d+ (?:timers?|crons?)\b|"
+    r"Ran\b|Running\b|Searched\b|Explored\b|"
+    r"Called \d+ MCP tools?\b|Listed\b|Scheduled \d+ (?:timers?|crons?)\b|"
     r"Updated task\b|Sent message\b|Invoked subagent\b"
     r").*$"
 )
@@ -2116,15 +2118,17 @@ QUIET_PASS_LINE_RE = re.compile(
 )
 _TOOL_ACTIVITY_LINE_RE = re.compile(rf"^{_TOOL_ACTIVITY_BODY}")
 # Anything in a 🟢 line that the owner should still see: a finding marker, a question, a PR or a merge.
+# "no PRs waiting" and "no merges" report a passed check, so a "no " right before is allowed.
 _GREEN_LINE_BLOCKER_RE = re.compile(
-    r"[🔴🟡📝?]|#\d+|\bPR\s*#?\d+\b|\b(?:merg(?:e|ed|ing)|opened|reverted|revert)\b",
+    r"[🔴🟡📝?]|#\d+|(?<!no )\b(?:PRs?|pull requests?|merg\w*|revert\w*)\b",
     re.IGNORECASE,
 )
 
 
 def _is_tool_summary_line(line: str) -> bool:
     """True for a TUI's collapsed tool activity line, such as "Searched for 2 patterns, ran 3 shell commands"."""
-    return _TOOL_ACTIVITY_LINE_RE.match(line.strip()) is not None
+    line = line.strip()
+    return "?" not in line and _TOOL_ACTIVITY_LINE_RE.match(line) is not None
 
 
 def _is_green_check_line(line: str) -> bool:
@@ -5098,9 +5102,15 @@ class BridgeDaemon:
             digest is not None
             and re.search(r"(?:[a-z0-9_-]+#\d+|\bPR\s*#?\d+\b|\bmerged\b|\bopened\s+PR\b)", " ".join(digest.done), re.I)
         )
-        is_all_green = is_quiet_pass_turn(cleaned_turn) or bool(
-            digest is not None and digest.checks and not digest.findings and not digest.attention and not has_pr_or_fix
-        )
+        # A quiet pass line stands in for the checks list, but never overrides what the summarizer
+        # found; it decides alone only when the summarizer gave nothing.
+        is_quiet = is_quiet_pass_turn(cleaned_turn)
+        if digest is None:
+            is_all_green = is_quiet
+        else:
+            is_all_green = bool(
+                (digest.checks or is_quiet) and not digest.findings and not digest.attention and not has_pr_or_fix
+            )
         message_html = format_done_message(
             snap, cleaned_turn, digest=digest, include_output=True, summary_failed=digest is None
         )
