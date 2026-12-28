@@ -1800,6 +1800,9 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "● Opened PR for retries",
             "✓ Ran gh pr merge 31 --squash",
             "✓ Ran gh pr list (PR 31 failing)",
+            "✓ Ran tests (opened pr 31)",
+            "✓ Ran gh pr list (pr 31 awaiting review)",
+            "✓ Ran hub pr list",
             "✓ Ran gh pr view #12",
             "✓ Ran git revert abc123",
             "✓ Ran gh pr list?",
@@ -1817,7 +1820,7 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             raw = f"❯ go\n\n✓ Ran gh pr list {mark}\n\n{green}"
             self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
             self.assertTrue(raw_turn_has_owner_marks(raw), raw)
-        # Outside a tool line a lowercase "pr" still counts.
+        # A lowercase "pr" that is not the gh subcommand still counts.
         self.assertFalse(is_quiet_pass_turn("Jun pass 188, 09:30 ET: all green, nothing new\n🟢 pr awaiting review"))
 
     def test_skip_when_green_sends_a_pass_whose_raw_turn_has_a_mark(self) -> None:
