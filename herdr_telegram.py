@@ -2205,9 +2205,10 @@ def is_quiet_pass_turn(cleaned_turn: str) -> bool:
     green and a skip_when_green route would text it. Every line before the
     status line must be collapsed tool activity and every line after it a 🟢
     line with no finding, question, PR or merge: anything else means the
-    turn is not quiet.
+    turn is not quiet. Codex's "• " reply bullet, which turn cleaning keeps,
+    is dropped first.
     """
-    lines = [line.strip() for line in cleaned_turn.splitlines() if line.strip()]
+    lines = [re.sub(r"^•\s+", "", line.strip()) for line in cleaned_turn.splitlines() if line.strip()]
     status_idx = next((i for i, line in enumerate(lines) if QUIET_PASS_LINE_RE.match(line)), None)
     if status_idx is None or _has_owner_content(lines[status_idx]):
         return False

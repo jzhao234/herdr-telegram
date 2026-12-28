@@ -1771,6 +1771,15 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
         raw = f"────────────────────────────────\n> fix the 🔴 one\n\n{green}"
         self.assertFalse(raw_turn_has_owner_marks(raw, agent_kind="agy"), raw)
 
+    def test_quiet_pass_under_codex_bullets(self) -> None:
+        # Codex prints its reply and tool activity after a "• " bullet, which turn cleaning keeps.
+        green = "• Jun pass 192, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        for raw in (f"› go\n\n• Ran 2 commands\n\n{green}", f"› go\n\n{green}"):
+            self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="codex")), raw)
+        for prose in ("• 🟡 [P2] big-brain CI red", "• Portal is down"):
+            raw = f"› go\n\n{prose}\n\n{green}"
+            self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="codex")), raw)
+
     def test_skip_when_green_sends_a_pass_whose_raw_turn_has_a_mark(self) -> None:
         def snap(status: str, seq: int) -> AgentSnapshot:
             return make_snap(
