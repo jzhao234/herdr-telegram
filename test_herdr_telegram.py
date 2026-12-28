@@ -1675,6 +1675,12 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Ran 2 commands (🔴 deploy failed)\nJun pass 7: all green.",
             "Ran 2 commands (opened a pull request)\nJun pass 7: all green.",
             "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 PR123 opened",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Opened https://github.com/org/repo/pull/42",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites OK, [P1] database down",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites OK, backup failed",
+            "Ran 2 commands (one failed)\nJun pass 7: all green.",
+            "Ran 2 commands (two things)\nJun pass 7: all green.",
+            "Merged PR pass 7: all green.",
         ):
             self.assertFalse(is_quiet_pass_turn(text), text)
 
@@ -1690,6 +1696,10 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Ran checks, portal down",
             "Ran 3 commands, the portal is down",
             "Searched for 🔴 in the logs",
+            'Ran checks and got "Restart now?"',
+            "Running low on disk: 2 GB left",
+            "Explored the logs, nothing new",
+            "Ran 2 commands (one failed)",
         ):
             turn = extract_last_agent_turn(f"❯ go\n\n● {prose}\n")
             self.assertEqual(turn, prose)
@@ -1708,14 +1718,18 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "● Called 3 MCP tools (monitoring/http_check)",
             "● Ran 3 commands, read 2 files",
             "✓ Ran ls .",
-            '● Searched for "ready?"',
             "● Searched for `a. B`",
         ):
             turn = extract_last_agent_turn(f"❯ go\n\n{chrome}\n\n● Done.\n")
             self.assertEqual(turn, "Done.", chrome)
 
     def test_quiet_line_never_hides_tool_prefixed_prose(self) -> None:
-        for prose in ("Ran checks, 🟡 portal down", "Ran checks, portal down"):
+        for prose in (
+            "Ran checks, 🟡 portal down",
+            "Ran checks, portal down",
+            'Ran checks and got "Restart now?"',
+            "Running low on disk: 2 GB left",
+        ):
             turn = extract_last_agent_turn(f"❯ go\n\n● {prose}\n\n● Jun pass 7, 12:30 ET: all green, nothing new\n")
             self.assertFalse(is_quiet_pass_turn(turn), turn)
 

@@ -1873,30 +1873,61 @@ _TOOL_ACTIVITY_SEGMENT = (
     r" \d+ (?i:(?:shell |background )?commands?|files?|patterns?|director(?:y|ies)|(?:MCP )?tools?"
     r"|memor(?:y|ies)|(?:sub)?agents?|tasks?|timers?|crons?|lines?|urls?|pages?|skills?|search(?:es)?|quer(?:y|ies))"
 )
-# A whole collapsed tool activity line: comma-joined segments, then an optional "(...)" detail
-# such as "(ctrl+o to expand)" or "(herdr_telegram.py)".
-_TOOL_ACTIVITY_BODY = rf"{_TOOL_ACTIVITY_SEGMENT}(?:, {_TOOL_ACTIVITY_SEGMENT})*(?:\s*\(.*\))?\s*$"
-# A TUI's tool chrome line ("● Ran 4 commands", "✓ Ran npm test", "● Listed tasks"). Agent prose is
-# also bulleted with "●", so _is_tool_chrome_line also checks that the line does not read as prose.
-_AGY_TOOL_CHROME_RE = re.compile(
-    r"^\s*[●✓✔✗✘◦○]\s+(?:"
+# The "(...)" detail a TUI puts after collapsed tool activity: "(ctrl+o to expand)" or one token
+# such as "(herdr_telegram.py)". Free text there ("(one failed)") is not tool chrome.
+_TOOL_ACTIVITY_DETAIL = r"\((?:ctrl\+o to expand|[^\s()]+)\)"
+# A whole collapsed tool activity line: comma-joined segments, then an optional detail.
+_TOOL_ACTIVITY_BODY = rf"{_TOOL_ACTIVITY_SEGMENT}(?:, {_TOOL_ACTIVITY_SEGMENT})*(?:\s*{_TOOL_ACTIVITY_DETAIL})?\s*$"
+# A TUI's tool chrome line. After a tool result glyph ("✓ Ran npm test") any text is the tool's.
+# Agent prose is also bulleted with "●", so after "●" only the fixed shapes TUIs print count:
+# "● Ran 4 commands (ctrl+o to expand)", "● Ran (npm test)", '● Searched for "foo"', "● Listed tasks".
+_TOOL_RESULT_CHROME_RE = re.compile(
+    r"^\s*[✓✔✗✘]\s+(?:"
     r"Read file|Edited file|Wrote file|Created file|Deleted file|"
     r"Ran\b|Running\b|Searched\b|Explored\b|"
     r"Called \d+ MCP tools?\b|Listed\b|Scheduled \d+ (?:timers?|crons?)\b|"
     r"Updated task\b|Sent message\b|Invoked subagent\b"
     r").*$"
 )
-# What the owner must see wherever it appears: a finding marker, or a PR, merge or revert.
-# "no PRs waiting" and "no merges" report a passed check, so a "no " right before is allowed.
-_FINDING_MARK_RE = re.compile(r"[🔴🟡📝]")
-_PR_WORD_RE = re.compile(r"#\d+|(?<!no )\b(?:PRs?|PR\d+|pull requests?|merg\w*|revert\w*)\b", re.IGNORECASE)
-# Quoted search patterns and commands ('Searched for "ready?"'), which say nothing about prose.
+_BULLET_TOOL_CHROME_RE = re.compile(
+    rf"^\s*[●◦○]\s+(?:{_TOOL_ACTIVITY_BODY}|(?:"
+    r"(?:Read|Edited|Wrote|Created|Deleted) file(?: \S+)?|"
+    r"(?:Ran|Running) ?\([^()\n]*\)|"
+    r'Searched for (?:"[^"\n]*"|`[^`\n]*`)|'
+    r"Listed (?:tasks|directory \S+)|"
+    r"Scheduled \d+ (?:timers?|crons?)\b.*|"
+    r"Updated task\b.*|Sent message\b.*|Invoked subagent\b.*"
+    r")\s*$)"
+)
+# What the owner must see wherever it appears: a finding marker or tag, a PR, merge or revert, or a
+# failure word. "no PRs waiting", "no merges" and "no errors" report a passed check, so a "no "
+# right before is allowed.
+_FINDING_MARK_RE = re.compile(r"[🔴🟡📝]|\[(?:P\d|Note)\]", re.IGNORECASE)
+_PR_WORD_RE = re.compile(
+    r"#\d+|/pull/\d+|(?<!no )\b(?:PRs?|PR\d+|pull requests?|merg\w*|revert\w*)\b",
+    re.IGNORECASE,
+)
+_FAILURE_WORD_RE = re.compile(
+    r"(?<!no )\b(?:fail\w*|errors?|down|broken|crash\w*|timed out|timeouts?|unhealthy|warn\w*|stuck|red)\b",
+    re.IGNORECASE,
+)
+# Quoted search patterns and commands ('Searched for "a. B"'), which say nothing about prose.
 _QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|`[^`\n]*`')
-# Prose: a question, a sentence break, or a word ending in a stop ("Ran checks." but not "Ran ls .").
-_PROSE_MARK_RE = re.compile(r"\?|[.!]\s+[A-Z]|[^\s.][.!:]\s*$")
+# Prose: a sentence break, or a word ending in a stop ("Ran checks." but not "Ran ls .").
+_PROSE_MARK_RE = re.compile(r"[.!]\s+[A-Z]|[^\s.][.!:]\s*$")
 # A comma that starts anything but another counted tool segment: "Ran checks, portal down".
 _PROSE_COMMA_RE = re.compile(rf",\s+(?!{_TOOL_ACTIVITY_SEGMENT})")
 _PAREN_DETAIL_RE = re.compile(r"\([^()\n]*\)")
+
+
+def _has_owner_content(line: str) -> bool:
+    """True when a line holds something the owner should see: a question, a finding, a PR or merge, or a failure."""
+    return (
+        "?" in line
+        or _FINDING_MARK_RE.search(line) is not None
+        or _PR_WORD_RE.search(line) is not None
+        or _FAILURE_WORD_RE.search(line) is not None
+    )
 
 
 def _is_tool_chrome_line(line: str) -> bool:
@@ -1905,9 +1936,9 @@ def _is_tool_chrome_line(line: str) -> bool:
     When in doubt the line is kept: a kept chrome line costs a noisier digest, a dropped
     line of prose can hide a finding behind an all-green status line.
     """
-    if _AGY_TOOL_CHROME_RE.match(line) is None:
+    if _TOOL_RESULT_CHROME_RE.match(line) is None and _BULLET_TOOL_CHROME_RE.match(line) is None:
         return False
-    if _FINDING_MARK_RE.search(line) or _PR_WORD_RE.search(line):
+    if _has_owner_content(line):
         return False
     unquoted = _QUOTED_SPAN_RE.sub("", line)
     if _PROSE_MARK_RE.search(unquoted):
@@ -2147,11 +2178,6 @@ QUIET_PASS_LINE_RE = re.compile(
 _TOOL_ACTIVITY_LINE_RE = re.compile(rf"^{_TOOL_ACTIVITY_BODY}")
 
 
-def _has_owner_content(line: str) -> bool:
-    """True when a line holds something the owner should still see: a finding marker, a question, a PR or a merge."""
-    return "?" in line or _FINDING_MARK_RE.search(line) is not None or _PR_WORD_RE.search(line) is not None
-
-
 def _is_tool_summary_line(line: str) -> bool:
     """True for a TUI's collapsed tool activity line, such as "Searched for 2 patterns, ran 3 shell commands"."""
     line = line.strip()
@@ -2177,7 +2203,7 @@ def is_quiet_pass_turn(cleaned_turn: str) -> bool:
     """
     lines = [line.strip() for line in cleaned_turn.splitlines() if line.strip()]
     status_idx = next((i for i, line in enumerate(lines) if QUIET_PASS_LINE_RE.match(line)), None)
-    if status_idx is None:
+    if status_idx is None or _has_owner_content(lines[status_idx]):
         return False
     return all(_is_tool_summary_line(line) for line in lines[:status_idx]) and all(
         _is_green_check_line(line) for line in lines[status_idx + 1 :]
