@@ -91,11 +91,13 @@ from herdr_telegram import (
     is_cowork_support,
     is_prod_snapshot,
     is_prod_workspace,
+    is_quiet_pass_turn,
     ordered_space_snapshots,
     parse_digest_json,
     parse_prod_workspaces,
     parse_slash_command,
     parse_spawn_args,
+    raw_turn_has_owner_marks,
     record_proactive_target,
     redact_secrets,
     resolve_reply_target,
@@ -1507,6 +1509,16 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
                 self.assertEqual(len(tg.sent), 1)
                 self.assertFalse(tg.sent[0]["disable_notification"])
 
+                # A quiet-shaped pass is still sent when the summarizer finds something in it.
+                herdr.outputs["w50:p1"] = (
+                    "Jun pass 93, 09:30 ET: all green, nothing new\n"
+                    "🟢 Sites (2/2, SSL ok), services (7/7), repos, no PRs waiting, portal p95 at 4.2s"
+                )
+                finish_turn()
+                self.assertEqual(len(tg.sent), 2)
+                herdr.outputs["w50:p1"] = "Jun pass 93: no P1s and nothing new. Sites, repos and services are green."
+                tg.sent.pop()
+
                 # A pass that merged something is sent even with no findings.
                 stub.findings = ()
                 stub.done = ("**Pass 94:** Merged big-brain#66 (Dependabot patch bump).",)
@@ -1535,6 +1547,299 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
                 done = [m for m in tg.sent[2:] if "<b>Done</b>" in m["text"]]
                 self.assertEqual(len(done), 1)
                 self.assertFalse(done[0]["disable_notification"])
+            finally:
+                daemon.close()
+
+    def test_skip_when_green_drops_a_one_line_quiet_pass(self) -> None:
+        class NoCallSummarizer(TurnSummarizer):
+            def __init__(self) -> None:
+                super().__init__(provider="agy", model="gemini-2.5-flash", binary="/bin/true")
+
+            def summarize(self, cleaned_turn: str, *, extra_style: str = "") -> DigestSections | None:
+                raise AssertionError("a short turn must not be summarized")
+
+        def snap(status: str, seq: int) -> AgentSnapshot:
+            return make_snap(
+                pane_id="w51:p1", workspace_id="w51", workspace_label="jun-bot", status=status, state_change_seq=seq
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            herdr = FakeHerdr({"w51:p1": snap("working", 1)})
+            tg = FakeTelegram()
+            route = RouteRule(
+                name="jun-bot",
+                match_workspaces=("jun-bot",),
+                idle_delay_seconds=0.0,
+                skip_when_green=True,
+            )
+            daemon = BridgeDaemon(
+                herdr=herdr,  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                clock=clock,
+                summarizer=NoCallSummarizer(),
+                rule_engine=RuleEngine(defaults=RouteDefaults(), routes=(route,)),
+                async_summaries=False,
+            )
+            try:
+                seq = 1
+
+                def finish_turn(output: str) -> None:
+                    nonlocal seq
+                    herdr.outputs["w51:p1"] = output
+                    herdr.snapshots["w51:p1"] = snap("working", seq + 1)
+                    daemon.poll_herdr_once()
+                    herdr.snapshots["w51:p1"] = snap("idle", seq + 2)
+                    seq += 2
+                    daemon.poll_herdr_once()
+                    clock.advance(5.0)
+                    daemon.poll_herdr_once()
+
+                daemon.poll_herdr_once()
+                finish_turn("Jun pass 158, 3:30 PM ET: all green.")
+                clock.advance(600.0)
+                daemon.poll_herdr_once()
+                self.assertEqual(tg.sent, [])
+
+                # A short pass that is not a bare all-green line is still sent.
+                finish_turn("Jun pass 159, 6:30 PM ET: all green except the portal.")
+                self.assertEqual(len(tg.sent), 1)
+                finish_turn("Jun pass 160: [P1] portal down.")
+                self.assertEqual(len(tg.sent), 2)
+                # A short finding above an all-green line is still sent.
+                finish_turn("[P1] Portal down.\nJun pass 161, 9:30 PM ET: all green.")
+                self.assertEqual(len(tg.sent), 3)
+                # The two-line quiet pass the /jun and /foreman skills end with is dropped.
+                finish_turn(
+                    "● Jun pass 188, 09:30 ET: all green, nothing new\n"
+                    "  🟢 Sites (2/2, SSL ok), services (7/7), repos, no PRs waiting"
+                )
+                self.assertEqual(len(tg.sent), 3)
+                # A question hidden behind a word that names a tool is still sent.
+                finish_turn("● Ran checks. Restart the server?\n\n● Jun pass 189, 12:30 ET: all green, nothing new")
+                self.assertEqual(len(tg.sent), 4)
+            finally:
+                daemon.close()
+
+    def test_is_quiet_pass_turn(self) -> None:
+        for text in (
+            "Jun pass 158, 3:30 PM ET: all green.",
+            "Searched for 2 patterns, ran 3 shell commands\n\nForeman pass 12, 9:00 AM EST: all green",
+            "  Ran 4 shell commands (ctrl+o to expand)\n\njun pass 7: All green.",
+            "Read 1 file, listed 2 directories, called 3 MCP tools\nJun pass 7, 3:30 PM ET: all green.",
+            # The /jun and /foreman quiet pass: the status line, then 🟢 lines.
+            "Jun pass 188, 09:30 ET: all green, nothing new\n"
+            "🟢 Sites (2/2, SSL ok), services (7/7), repos, no PRs waiting",
+            "Foreman pass 41, 21:00 ET: all green, nothing new\n"
+            "🟢 Tick, doctor (31/31), test database, no errors, no stuck jobs",
+            "Jun pass 190, 10:00 ET: all green\n🟢 Sites (2/2 up, SSL ok)\n🟢 big-brain CI + npm in sync",
+            "Jun pass 191, 10:30 ET: all green, nothing new\n🟢 Opened 3 connections, no PRs waiting, no merges",
+            "Ran 1 search\nJun pass 7: all green.",
+            "Ran 2 searches, read 1 file (ctrl+o to expand)\nJun pass 7: all green.",
+        ):
+            self.assertTrue(is_quiet_pass_turn(text), text)
+        for text in (
+            "",
+            "Jun pass 158, 3:30 PM ET: all green.\nBut the portal is down.",
+            "Jun pass 158, 3:30 PM ET: all green except the portal.",
+            "Jun pass 158: P1 portal down: all green.",
+            "Everything is all green.",
+            "[P1] Portal down.\nJun pass 7: all green.",
+            "Restart the server?\nJun pass 7: all green.",
+            "Merged PR #8.\nJun pass 7: all green.",
+            "Ran 3 shell commands, merged PR #8\nJun pass 7: all green.",
+            "I opened a PR for retries.\nJun pass 7: all green.",
+            # Prose that starts with a tool verb is not collapsed tool activity.
+            "Found 2 failing checks on main\nJun pass 7: all green.",
+            "Read the deploy log, it shows a 500\nJun pass 7: all green.",
+            "Updated the portal config\nJun pass 7: all green.",
+            "Ran checks\nJun pass 7: all green.",
+            # Anything for the owner after the status line.
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🔴 [P1] portal down (HTTP 500)",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟡 [P2] big-brain CI red",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n📝 [Note] merges paused until Friday",
+            "Jun pass 188, 09:30 ET: all green, nothing new\nMerged portfolio #31 (deps bump).",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites (2/2), merged portfolio #31",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites ok, PR #12 waiting on CI",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites ok. Restart the bridge?",
+            "Jun pass 188, 09:30 ET: all green, nothing new\nRestart the bridge?",
+            "Jun pass 188, 09:30 ET: all green, but the portal is slow\n🟢 Sites (2/2)",
+            "🟢 Sites (2/2)\nJun pass 188, 09:30 ET: all green, nothing new",
+            "Ran 2 commands (restart now?)\nJun pass 7: all green.",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 PR awaiting review",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites ok, pull request waiting",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Tick ok, merges pending",
+            # A "(...)" detail on a tool activity line is checked like a 🟢 line.
+            "Ran 2 commands (merged PR #8)\nJun pass 7: all green.",
+            "Ran 2 commands (🔴 deploy failed)\nJun pass 7: all green.",
+            "Ran 2 commands (opened a pull request)\nJun pass 7: all green.",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 PR123 opened",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Opened https://github.com/org/repo/pull/42",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites OK, [P1] database down",
+            "Jun pass 188, 09:30 ET: all green, nothing new\n🟢 Sites OK, backup failed",
+            "Ran 2 commands (one failed)\nJun pass 7: all green.",
+            "Ran 2 commands (two things)\nJun pass 7: all green.",
+            "Merged PR pass 7: all green.",
+        ):
+            self.assertFalse(is_quiet_pass_turn(text), text)
+
+    def test_cleaned_turn_keeps_prose_that_starts_with_a_tool_verb(self) -> None:
+        for prose in (
+            "Ran checks. Restart the server?",
+            "Running low on disk: 2 GB left.",
+            "Searched everywhere; the token is gone.",
+            "Listed the stale branches below.",
+            "Called 2 MCP tools. Restart now?",
+            "Ran npm test: 3 failures. Fix them?",
+            "Ran checks, 🟡 portal down",
+            "Ran checks, portal down",
+            "Ran 3 commands, the portal is down",
+            "Searched for 🔴 in the logs",
+            'Ran checks and got "Restart now?"',
+            "Running low on disk: 2 GB left",
+            "Explored the logs, nothing new",
+            "Ran 2 commands (one failed)",
+        ):
+            turn = extract_last_agent_turn(f"❯ go\n\n● {prose}\n")
+            self.assertEqual(turn, prose)
+        # Real collapsed tool activity is still dropped.
+        for chrome in (
+            "● Ran 4 commands (ctrl+o to expand)",
+            "● Ran (python3 sweep.py)",
+            "● Running (npm test)",
+            "● Searched for 2 patterns (ctrl+o to expand)",
+            "● Explored 1 file (herdr_telegram.py)",
+            "● Listed tasks",
+            "● Listed 3 directories",
+            "✓ Ran npm test",
+            '● Searched for "foo"',
+            "● Listed directory /tmp",
+            "● Called 3 MCP tools (monitoring/http_check)",
+            "● Ran 3 commands, read 2 files",
+            "✓ Ran ls .",
+            "● Searched for `a. B`",
+        ):
+            turn = extract_last_agent_turn(f"❯ go\n\n{chrome}\n\n● Done.\n")
+            self.assertEqual(turn, "Done.", chrome)
+
+    def test_quiet_line_never_hides_tool_prefixed_prose(self) -> None:
+        for prose in (
+            "Ran checks, 🟡 portal down",
+            "Ran checks, portal down",
+            'Ran checks and got "Restart now?"',
+            "Running low on disk: 2 GB left",
+        ):
+            turn = extract_last_agent_turn(f"❯ go\n\n● {prose}\n\n● Jun pass 7, 12:30 ET: all green, nothing new\n")
+            self.assertFalse(is_quiet_pass_turn(turn), turn)
+
+    def test_raw_turn_owner_mark_beats_wakeup_slicing(self) -> None:
+        green = "● Jun pass 192, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        for mark in ("🔴 [P1] outage", "🟡 [P2] big-brain CI red", "📝 [Note] merges paused"):
+            # No prompt in the window: wakeup slicing cuts the turn at the tool line and drops the mark.
+            raw = f"● {mark}\n\n● Ran 2 commands\n\n{green}"
+            self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+            self.assertTrue(raw_turn_has_owner_marks(raw), raw)
+        # Secret redaction must not swallow a mark.
+        raw = f"● Deployment token: 🔴 expired\n\n● Ran 2 commands\n\n{green}"
+        self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+        self.assertTrue(raw_turn_has_owner_marks(raw), raw)
+        # A mark before the latest user prompt belongs to an earlier turn.
+        self.assertFalse(raw_turn_has_owner_marks(f"● 🔴 [P1] outage\n\n❯ go\n\n● Ran 2 commands\n\n{green}"))
+        self.assertFalse(raw_turn_has_owner_marks(f"● Ran 2 commands\n\n{green}"))
+
+    def test_raw_turn_owner_mark_beats_bottom_chrome_trim(self) -> None:
+        green = "● Jun pass 192, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        # A trailing spinner line is bottom TUI chrome, so the summary path trims it.
+        raw = f"❯ go\n\n● Ran 2 commands\n\n{green}⠋ Checking 🔴 outage\n"
+        self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+        self.assertTrue(raw_turn_has_owner_marks(raw), raw)
+        # A real all-green pass under a footer with no mark still reads as quiet.
+        footer = "\n────────────────────────────────\n❯ \n────────────────────────────────\n  🤖 Opus 5.5 | ctx 12%\n"
+        raw = f"❯ go\n\n● Ran 2 commands\n\n{green}{footer}"
+        self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+        self.assertFalse(raw_turn_has_owner_marks(raw), raw)
+
+    def test_raw_turn_owner_mark_beats_agy_pasted_prompt_skip(self) -> None:
+        green = "● Jun pass 192, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        # After Agy's '> ' prompt, the summary path skips to the first blank line as a pasted prompt.
+        raw = f"────────────────────────────────\n> go\n● 🔴 outage\n\n{green}"
+        self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="agy")), raw)
+        self.assertTrue(raw_turn_has_owner_marks(raw, agent_kind="agy"), raw)
+        # The prompt line itself is the owner's text and does not count.
+        raw = f"────────────────────────────────\n> fix the 🔴 one\n\n{green}"
+        self.assertFalse(raw_turn_has_owner_marks(raw, agent_kind="agy"), raw)
+
+    def test_quiet_pass_under_codex_bullets(self) -> None:
+        # Codex prints its reply and tool activity after a "• " bullet, which turn cleaning keeps.
+        green = "• Jun pass 192, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        for raw in (f"› go\n\n• Ran 2 commands\n\n{green}", f"› go\n\n{green}"):
+            self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="codex")), raw)
+        for prose in ("• 🟡 [P2] big-brain CI red", "• Portal is down"):
+            raw = f"› go\n\n{prose}\n\n{green}"
+            self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="codex")), raw)
+
+    def test_skip_when_green_sends_a_pass_whose_raw_turn_has_a_mark(self) -> None:
+        def snap(status: str, seq: int) -> AgentSnapshot:
+            return make_snap(
+                pane_id="w52:p1", workspace_id="w52", workspace_label="jun-bot", status=status, state_change_seq=seq
+            )
+
+        class ChecksOnlySummarizer(TurnSummarizer):
+            def __init__(self) -> None:
+                super().__init__(provider="agy", model="gemini-2.5-flash", binary="/bin/true")
+
+            def needs_llm(self, cleaned_turn: str) -> bool:
+                return "pass 300" in cleaned_turn
+
+            def summarize(self, cleaned_turn: str, *, extra_style: str = "") -> DigestSections | None:
+                return DigestSections(done=("Patrol pass.",), checks=("Sites 2/2",))
+
+        green = "● Jun pass {n}, 13:00 ET: all green, nothing new\n  🟢 Sites (2/2, SSL ok)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            herdr = FakeHerdr({"w52:p1": snap("working", 1)})
+            tg = FakeTelegram()
+            route = RouteRule(
+                name="jun-bot", match_workspaces=("jun-bot",), idle_delay_seconds=0.0, skip_when_green=True
+            )
+            daemon = BridgeDaemon(
+                herdr=herdr,  # type: ignore[arg-type]
+                telegram=tg,  # type: ignore[arg-type]
+                chat_id="777",
+                state_path=Path(tmp) / "state.json",
+                clock=clock,
+                summarizer=ChecksOnlySummarizer(),
+                rule_engine=RuleEngine(defaults=RouteDefaults(), routes=(route,)),
+                async_summaries=False,
+            )
+            try:
+                seq = 1
+
+                def finish_turn(output: str) -> None:
+                    nonlocal seq
+                    herdr.outputs["w52:p1"] = output
+                    herdr.snapshots["w52:p1"] = snap("working", seq + 1)
+                    daemon.poll_herdr_once()
+                    herdr.snapshots["w52:p1"] = snap("idle", seq + 2)
+                    seq += 2
+                    daemon.poll_herdr_once()
+                    clock.advance(5.0)
+                    daemon.poll_herdr_once()
+
+                daemon.poll_herdr_once()
+                # A genuine all-green pass is still dropped.
+                finish_turn("● Ran 2 commands\n\n" + green.format(n=200))
+                self.assertEqual(tg.sent, [])
+                for n, mark in enumerate(("🔴 [P1] outage", "🟡 [P2] big-brain CI red", "📝 [Note] merges paused")):
+                    finish_turn(f"● {mark}\n\n● Ran 2 commands\n\n" + green.format(n=201 + n))
+                    self.assertEqual(len(tg.sent), n + 1, mark)
+                # The summarizer's checks-only digest does not make a marked turn green either.
+                finish_turn("● 🔴 [P1] outage\n\n● Ran 2 commands\n\n" + green.format(n=300))
+                self.assertEqual(len(tg.sent), 4)
+                finish_turn("● Ran 2 commands\n\n" + green.format(n=300))
+                self.assertEqual(len(tg.sent), 4)
             finally:
                 daemon.close()
 

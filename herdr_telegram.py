@@ -1865,14 +1865,87 @@ _TOOL_TRACE_RESULT_RE = re.compile(
 _AGY_THOUGHT_RE = re.compile(r"^\s*[○▸▾]\s+Thought\b.*$")
 _AGY_ENTRY_THOUGHT_RE = re.compile(r"^\s*○\s+Thought\b.*$")
 _AGY_COLLAPSED_ACTIONS_RE = re.compile(r"^\s*…\s+\d+\s+more actions?\b.*$")
-_AGY_TOOL_CHROME_RE = re.compile(
-    r"^\s*[●✓✔✗✘◦○]\s+(?:"
+# One counted segment of a TUI's collapsed tool activity, such as "ran 3 shell commands" or
+# "Searched for 2 patterns". The noun must be a kind of tool output, so prose that merely starts
+# with one of these verbs ("Found 2 failing checks", "Updated the portal config") is not one.
+_TOOL_ACTIVITY_SEGMENT = (
+    r"(?i:ran|running|read|searched(?: for)?|called|listed|wrote|edited|fetched|explored|created|updated|loaded)"
+    r" \d+ (?i:(?:shell |background )?commands?|files?|patterns?|director(?:y|ies)|(?:MCP )?tools?"
+    r"|memor(?:y|ies)|(?:sub)?agents?|tasks?|timers?|crons?|lines?|urls?|pages?|skills?|search(?:es)?|quer(?:y|ies))"
+)
+# The "(...)" detail a TUI puts after collapsed tool activity: "(ctrl+o to expand)" or one token
+# such as "(herdr_telegram.py)". Free text there ("(one failed)") is not tool chrome.
+_TOOL_ACTIVITY_DETAIL = r"\((?:ctrl\+o to expand|[^\s()]+)\)"
+# A whole collapsed tool activity line: comma-joined segments, then an optional detail.
+_TOOL_ACTIVITY_BODY = rf"{_TOOL_ACTIVITY_SEGMENT}(?:, {_TOOL_ACTIVITY_SEGMENT})*(?:\s*{_TOOL_ACTIVITY_DETAIL})?\s*$"
+# A TUI's tool chrome line. After a tool result glyph ("✓ Ran npm test") any text is the tool's.
+# Agent prose is also bulleted with "●", so after "●" only the fixed shapes TUIs print count:
+# "● Ran 4 commands (ctrl+o to expand)", "● Ran (npm test)", '● Searched for "foo"', "● Listed tasks".
+_TOOL_RESULT_CHROME_RE = re.compile(
+    r"^\s*[✓✔✗✘]\s+(?:"
     r"Read file|Edited file|Wrote file|Created file|Deleted file|"
     r"Ran\b|Running\b|Searched\b|Explored\b|"
     r"Called \d+ MCP tools?\b|Listed\b|Scheduled \d+ (?:timers?|crons?)\b|"
     r"Updated task\b|Sent message\b|Invoked subagent\b"
     r").*$"
 )
+_BULLET_TOOL_CHROME_RE = re.compile(
+    rf"^\s*[●◦○]\s+(?:{_TOOL_ACTIVITY_BODY}|(?:"
+    r"(?:Read|Edited|Wrote|Created|Deleted) file(?: \S+)?|"
+    r"(?:Ran|Running) ?\([^()\n]*\)|"
+    r'Searched for (?:"[^"\n]*"|`[^`\n]*`)|'
+    r"Listed (?:tasks|directory \S+)|"
+    r"Scheduled \d+ (?:timers?|crons?)\b.*|"
+    r"Updated task\b.*|Sent message\b.*|Invoked subagent\b.*"
+    r")\s*$)"
+)
+# What the owner must see wherever it appears: a finding marker or tag, a PR, merge or revert, or a
+# failure word. "no PRs waiting", "no merges" and "no errors" report a passed check, so a "no "
+# right before is allowed.
+_FINDING_MARK_RE = re.compile(r"[🔴🟡📝]|\[(?:P\d|Note)\]", re.IGNORECASE)
+_PR_WORD_RE = re.compile(
+    r"#\d+|/pull/\d+|(?<!no )\b(?:PRs?|PR\d+|pull requests?|merg\w*|revert\w*)\b",
+    re.IGNORECASE,
+)
+_FAILURE_WORD_RE = re.compile(
+    r"(?<!no )\b(?:fail\w*|errors?|down|broken|crash\w*|timed out|timeouts?|unhealthy|warn\w*|stuck|red)\b",
+    re.IGNORECASE,
+)
+# Quoted search patterns and commands ('Searched for "a. B"'), which say nothing about prose.
+_QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|`[^`\n]*`')
+# Prose: a sentence break, or a word ending in a stop ("Ran checks." but not "Ran ls .").
+_PROSE_MARK_RE = re.compile(r"[.!]\s+[A-Z]|[^\s.][.!:]\s*$")
+# A comma that starts anything but another counted tool segment: "Ran checks, portal down".
+_PROSE_COMMA_RE = re.compile(rf",\s+(?!{_TOOL_ACTIVITY_SEGMENT})")
+_PAREN_DETAIL_RE = re.compile(r"\([^()\n]*\)")
+
+
+def _has_owner_content(line: str) -> bool:
+    """True when a line holds something the owner should see: a question, a finding, a PR or merge, or a failure."""
+    return (
+        "?" in line
+        or _FINDING_MARK_RE.search(line) is not None
+        or _PR_WORD_RE.search(line) is not None
+        or _FAILURE_WORD_RE.search(line) is not None
+    )
+
+
+def _is_tool_chrome_line(line: str) -> bool:
+    """True for a TUI's tool chrome line that carries nothing the owner must read.
+
+    When in doubt the line is kept: a kept chrome line costs a noisier digest, a dropped
+    line of prose can hide a finding behind an all-green status line.
+    """
+    if _TOOL_RESULT_CHROME_RE.match(line) is None and _BULLET_TOOL_CHROME_RE.match(line) is None:
+        return False
+    if _has_owner_content(line):
+        return False
+    unquoted = _QUOTED_SPAN_RE.sub("", line)
+    if _PROSE_MARK_RE.search(unquoted):
+        return False
+    return _PROSE_COMMA_RE.search(_PAREN_DETAIL_RE.sub("", unquoted)) is None
+
+
 _SCHEDULED_TIMER_TRACE_RE = re.compile(
     r"\bScheduled\s+\d+\s+timers?\s*\(\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?)\b",
     re.IGNORECASE,
@@ -1950,7 +2023,7 @@ def _is_turn_trace_line(line: str) -> bool:
         or _TOOL_TRACE_RESULT_RE.match(line)
         or _AGY_THOUGHT_RE.match(line)
         or _AGY_COLLAPSED_ACTIONS_RE.match(line)
-        or _AGY_TOOL_CHROME_RE.match(line)
+        or _is_tool_chrome_line(line)
     )
 
 
@@ -1976,6 +2049,19 @@ def _is_user_prompt_line(
     return False
 
 
+def _find_last_prompt_idx(lines: Sequence[str], custom_prefixes: tuple[str, ...] = ()) -> int | None:
+    """Index of the last user prompt line outside a code fence, or None."""
+    in_fence = False
+    last_prompt_idx: int | None = None
+    for idx, ln in enumerate(lines):
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and _is_user_prompt_line(lines, idx, custom_prefixes):
+            last_prompt_idx = idx
+    return last_prompt_idx
+
+
 def _extract_latest_turn_raw_lines(
     redacted: str,
     agent_kind: str = "",
@@ -1995,14 +2081,7 @@ def _extract_latest_turn_raw_lines(
     if not lines:
         return []
 
-    in_fence = False
-    last_prompt_idx: int | None = None
-    for idx, ln in enumerate(lines):
-        if ln.lstrip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if not in_fence and _is_user_prompt_line(lines, idx, custom_prefixes):
-            last_prompt_idx = idx
+    last_prompt_idx = _find_last_prompt_idx(lines, custom_prefixes)
 
     is_agy_gt_prompt = False
     if last_prompt_idx is not None:
@@ -2095,6 +2174,93 @@ def _clean_turn_lines(lines: Sequence[str]) -> str:
     while collapsed and not collapsed[-1].strip():
         collapsed.pop()
     return strip_em_dashes("\n".join(collapsed)).strip()
+
+
+QUIET_PASS_LINE_RE = re.compile(
+    r"^[A-Za-z][\w.-]*(?: [A-Za-z][\w.-]*){0,3} pass \d+"
+    r"(?:, \d{1,2}:\d{2}(?:\s?[AP]M)?(?: [A-Z]{2,4})?)?: all green(?:,? nothing new)?\.?$",
+    re.IGNORECASE,
+)
+_TOOL_ACTIVITY_LINE_RE = re.compile(rf"^{_TOOL_ACTIVITY_BODY}")
+
+
+def _is_tool_summary_line(line: str) -> bool:
+    """True for a TUI's collapsed tool activity line, such as "Searched for 2 patterns, ran 3 shell commands"."""
+    line = line.strip()
+    return not _has_owner_content(line) and _TOOL_ACTIVITY_LINE_RE.match(line) is not None
+
+
+def _is_green_check_line(line: str) -> bool:
+    """True for a patrol's 🟢 line that reports only passed checks, such as "🟢 Sites (2/2, SSL ok)"."""
+    return line.startswith("🟢") and not _has_owner_content(line)
+
+
+def is_quiet_pass_turn(cleaned_turn: str) -> bool:
+    """True when a turn is a patrol's whole all-green report and nothing else.
+
+    Patrols such as /jun and /foreman end a pass with nothing for the owner
+    as a status line, "Jun pass 188, 09:30 ET: all green, nothing new",
+    optionally followed by 🟢 lines of passed checks. That is shorter than the
+    summarizer's minimum, so without this it would never be classified as
+    green and a skip_when_green route would text it. Every line before the
+    status line must be collapsed tool activity and every line after it a 🟢
+    line with no finding, question, PR or merge: anything else means the
+    turn is not quiet. Codex's "• " reply bullet, which turn cleaning keeps,
+    is dropped first.
+    """
+    lines = [re.sub(r"^•\s+", "", line.strip()) for line in cleaned_turn.splitlines() if line.strip()]
+    status_idx = next((i for i, line in enumerate(lines) if QUIET_PASS_LINE_RE.match(line)), None)
+    if status_idx is None or _has_owner_content(lines[status_idx]):
+        return False
+    return all(_is_tool_summary_line(line) for line in lines[:status_idx]) and all(
+        _is_green_check_line(line) for line in lines[status_idx + 1 :]
+    )
+
+
+OWNER_MARKS = ("🔴", "🟡", "📝")
+
+
+def raw_turn_has_owner_marks(
+    raw: str,
+    agent_kind: str = "",
+    *,
+    agent_registry: AgentRegistry | None = None,
+) -> bool:
+    """True when a 🔴, 🟡 or 📝 mark appears anywhere in the latest turn's raw text.
+
+    It scans the untrimmed read from the line after the last user prompt to the
+    end, so no slicing the summary path does can hide a finding: not the
+    wakeup cut (a 🔴 line, then a tool line, then an all-green status line), not
+    the bottom chrome trim (a trailing "⠋ Checking 🔴 outage" spinner), and not
+    Agy's pasted-prompt skip (a "● 🔴 outage" line right after "> go"). Bottom
+    chrome (status lines, an empty input box) is set aside only to find that
+    prompt, the same way the summary path finds it. Without a prompt, or with
+    nothing after it, the whole read counts. The cost is the noisy direction: a mark in a footer or an Agy
+    prompt makes that pass get texted. It reads the text before secret
+    redaction too, since redaction can swallow a mark ("token: 🔴 expired");
+    only a yes or no leaves this function.
+    """
+    lines = [ln.rstrip() for ln in raw.splitlines()]
+    registry = agent_registry if agent_registry is not None else DEFAULT_AGENT_REGISTRY
+    custom_prefixes = registry.prompt_prefixes_for(agent_kind) if agent_kind else ()
+
+    end = len(lines)
+    while end > 0 and len(lines) - end < 20 and _is_bottom_tui_chrome(lines[end - 1], agent_kind, registry):
+        end -= 1
+    start = 0
+    while start < end and not lines[start].strip():
+        start += 1
+
+    scan: Sequence[str] = lines
+    prompt_idx = _find_last_prompt_idx(lines[start:end], custom_prefixes)
+    if prompt_idx is not None:
+        after_prompt = start + prompt_idx + 1
+        if any(
+            ln.strip() and not _HR_DIVIDER_RE.match(ln) and not _BOX_BORDER_ONLY_RE.match(ln)
+            for ln in lines[after_prompt:end]
+        ):
+            scan = lines[after_prompt:]
+    return any(mark in line for line in scan for mark in OWNER_MARKS)
 
 
 def extract_last_agent_turn(
@@ -5034,6 +5200,8 @@ class BridgeDaemon:
         snap: AgentSnapshot,
         cleaned_turn: str,
         route: ResolvedRoute | None = None,
+        *,
+        raw_has_owner_marks: bool = False,
     ) -> SummaryJobResult:
         eff_route = route if route is not None else self._route_for_snapshot(snap)
         summarizer = self._summarizer_for_route(eff_route)
@@ -5042,9 +5210,17 @@ class BridgeDaemon:
             digest is not None
             and re.search(r"(?:[a-z0-9_-]+#\d+|\bPR\s*#?\d+\b|\bmerged\b|\bopened\s+PR\b)", " ".join(digest.done), re.I)
         )
-        is_all_green = bool(
-            digest is not None and digest.checks and not digest.findings and not digest.attention and not has_pr_or_fix
-        )
+        # A quiet pass line stands in for the checks list, but never overrides what the summarizer
+        # found; it decides alone only when the summarizer gave nothing.
+        is_quiet = is_quiet_pass_turn(cleaned_turn)
+        if raw_has_owner_marks:
+            is_all_green = False
+        elif digest is None:
+            is_all_green = is_quiet
+        else:
+            is_all_green = bool(
+                (digest.checks or is_quiet) and not digest.findings and not digest.attention and not has_pr_or_fix
+            )
         message_html = format_done_message(
             snap, cleaned_turn, digest=digest, include_output=True, summary_failed=digest is None
         )
@@ -5256,6 +5432,11 @@ class BridgeDaemon:
                                 agent_kind=self._effective_agent_key(snap),
                                 agent_registry=self.agent_registry,
                             )
+                            raw_has_marks = raw_turn_has_owner_marks(
+                                raw_output,
+                                agent_kind=self._effective_agent_key(snap),
+                                agent_registry=self.agent_registry,
+                            )
                             route_summarizer = self._summarizer_for_route(route)
                             if route_summarizer.needs_llm(cleaned_turn):
                                 if self.async_summaries:
@@ -5271,6 +5452,7 @@ class BridgeDaemon:
                                             snap,
                                             cleaned_turn,
                                             route,
+                                            raw_has_owner_marks=raw_has_marks,
                                         )
                                         self._summary_futures.append(
                                             SummaryJobSpec(
@@ -5283,7 +5465,12 @@ class BridgeDaemon:
                                         )
                                     continue
                                 job_res = self._build_done_summary_job(
-                                    key, tracked.generation, snap, cleaned_turn, route
+                                    key,
+                                    tracked.generation,
+                                    snap,
+                                    cleaned_turn,
+                                    route,
+                                    raw_has_owner_marks=raw_has_marks,
                                 )
                                 tracked.prepared_text = job_res.message_html
                                 tracked.prepared_gen = tracked.generation
@@ -5296,7 +5483,7 @@ class BridgeDaemon:
                                     include_output=True,
                                 )
                                 tracked.prepared_gen = tracked.generation
-                                tracked.prepared_all_green = False
+                                tracked.prepared_all_green = not raw_has_marks and is_quiet_pass_turn(cleaned_turn)
 
                     try:
                         fresh_snapshots = self._enrich_snapshots(self.herdr.list_agents())
