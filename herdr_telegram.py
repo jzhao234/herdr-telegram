@@ -2230,10 +2230,12 @@ def raw_turn_has_owner_marks(
     The check runs before wakeup slicing and tool chrome stripping, so a finding
     the slicer cuts off still counts. Without a prompt in the window, a 🔴 line,
     then a tool line, then an all-green status line is sliced at the tool line,
-    and the cleaned turn alone would read as a quiet pass.
+    and the cleaned turn alone would read as a quiet pass. It reads the text
+    before secret redaction too, since redaction can swallow a mark ("token:
+    🔴 expired"); only a yes or no leaves this function.
     """
     lines = _extract_latest_turn_raw_lines(
-        redact_secrets(raw), agent_kind=agent_kind, agent_registry=agent_registry, slice_wakeups=False
+        raw, agent_kind=agent_kind, agent_registry=agent_registry, slice_wakeups=False
     )
     return any(mark in line for line in lines for mark in OWNER_MARKS)
 

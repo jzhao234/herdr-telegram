@@ -1741,6 +1741,10 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             raw = f"● {mark}\n\n● Ran 2 commands\n\n{green}"
             self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
             self.assertTrue(raw_turn_has_owner_marks(raw), raw)
+        # Secret redaction must not swallow a mark.
+        raw = f"● Deployment token: 🔴 expired\n\n● Ran 2 commands\n\n{green}"
+        self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw)), raw)
+        self.assertTrue(raw_turn_has_owner_marks(raw), raw)
         # A mark before the latest user prompt belongs to an earlier turn.
         self.assertFalse(raw_turn_has_owner_marks(f"● 🔴 [P1] outage\n\n❯ go\n\n● Ran 2 commands\n\n{green}"))
         self.assertFalse(raw_turn_has_owner_marks(f"● Ran 2 commands\n\n{green}"))
