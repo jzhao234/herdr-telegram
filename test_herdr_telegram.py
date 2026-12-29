@@ -1638,11 +1638,17 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
             "Jun pass 191, 10:30 ET: all green, nothing new\n🟢 Opened 3 connections, no PRs waiting, no merges",
             "Ran 1 search\nJun pass 7: all green.",
             "Ran 2 searches, read 1 file (ctrl+o to expand)\nJun pass 7: all green.",
+            # Claude Code names the MCP server it called instead of counting tools.
+            "Called plugin:jun-ops:jun-ops, ran 4 shell commands\nJun pass 7: all green.",
+            "Called jun-ops 2 times, read 1 file\nJun pass 7: all green.",
         ):
             self.assertTrue(is_quiet_pass_turn(text), text)
         for text in (
             "",
             "Jun pass 158, 3:30 PM ET: all green.\nBut the portal is down.",
+            "Called Jun\nJun pass 7: all green.",
+            "Called plugin:jun-ops:jun-ops, portal down\nJun pass 7: all green.",
+            "Called plugin:jun-ops:jun-ops and it failed\nJun pass 7: all green.",
             "Jun pass 158, 3:30 PM ET: all green except the portal.",
             "Jun pass 158: P1 portal down: all green.",
             "Everything is all green.",
@@ -1779,6 +1785,109 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
         for prose in ("• 🟡 [P2] big-brain CI red", "• Portal is down"):
             raw = f"› go\n\n{prose}\n\n{green}"
             self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="codex")), raw)
+
+    # An idle Claude Code patrol pane between cron-fired passes, trimmed from a real capture.
+    CLAUDE_RULE = "─" * 70
+    CLAUDE_IDLE_BOTTOM = (
+        f"{CLAUDE_RULE}\n"
+        "❯\xa0okay\n"  # the greyed prompt suggestion: never submitted
+        f"{CLAUDE_RULE}\n"
+        "  🤖 Opus 5.5 (medium)  |  🧠 43%  |  ⚡ 5h 1% (4h28m)\n"
+        "  ·\n"
+        "  ⏵⏵ auto mode on · 2 background tasks · ← 1 agent · ↓ to manage\n"
+    )
+    CLAUDE_PASS_193 = (
+        "✻ Baked for 37s · done Monday 9:30 PM\n"
+        "\n"
+        "※ recap: I'm keeping your personal projects patrolled and getting all-green\n"
+        "  passes to stop texting you; the 9:30 PM pass was all green.\n"
+        "\n"
+        "∷ Running scheduled task (Dec 29 12:30am)\n"
+        "\n"
+        "  Called plugin:jun-ops:jun-ops, ran 4 shell commands\n"
+        "\n"
+        "● Jun pass 193, 12:30 AM ET: all green\n"
+        "\n"
+        "  🟢 Sites (2/2, SSL ok), services (7/7), repos, vault in sync\n"
+        "\n"
+        "✻ Cooked for 34s · done 12:30 AM\n"
+        "\n"
+        "※ recap: The /jun patrol is running and everything is green; PR #8's\n"
+        "  quiet-pass change is live on the bridge.\n"
+        "\n"
+    )
+
+    def test_claude_scheduled_task_pass_is_quiet(self) -> None:
+        raw = self.CLAUDE_PASS_193 + self.CLAUDE_IDLE_BOTTOM
+        turn = extract_last_agent_turn(raw, agent_kind="claude")
+        self.assertEqual(
+            turn,
+            "Called plugin:jun-ops:jun-ops, ran 4 shell commands\n\n"
+            "Jun pass 193, 12:30 AM ET: all green\n\n"
+            "  🟢 Sites (2/2, SSL ok), services (7/7), repos, vault in sync",
+        )
+        self.assertTrue(is_quiet_pass_turn(turn), turn)
+        self.assertFalse(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
+
+    def test_claude_scheduled_task_marker_is_a_turn_boundary(self) -> None:
+        bottom = self.CLAUDE_IDLE_BOTTOM
+        green = "● Jun pass 9, 3:30 AM ET: all green\n\n  🟢 Sites (2/2, SSL ok)\n\n"
+        earlier = "● 🔴 [P1] portal down\n\n✻ Cooked for 34s · done 12:30 AM\n\n"
+        # A finding in the previous scheduled pass was texted with that pass, not this one.
+        raw = f"{earlier}∷ Running scheduled task (Dec 29 3:30am)\n\n{green}{bottom}"
+        self.assertTrue(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="claude")), raw)
+        self.assertFalse(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
+        # A finding inside the scheduled pass is still the owner's.
+        for finding in ("● 🔴 [P1] portal down", "● 🟡 [P2] big-brain CI red", "● 📝 [Note] merges paused"):
+            raw = f"∷ Running scheduled task (Dec 29 3:30am)\n\n{finding}\n\n{green}{bottom}"
+            self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="claude")), raw)
+            self.assertTrue(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
+        # A prompt the owner submitted after a scheduled pass starts the latest turn.
+        raw = (
+            f"∷ Running scheduled task (Dec 29 3:30am)\n\n{green}❯ check the portal\n\n● The portal is up.\n\n{bottom}"
+        )
+        self.assertEqual(extract_last_agent_turn(raw, agent_kind="claude"), "The portal is up.")
+
+    def test_claude_scheduled_pass_with_extra_prose_is_not_quiet(self) -> None:
+        # Pass 194 from the same capture: the turn has a sentence besides the status line, so it is texted.
+        raw = (
+            self.CLAUDE_PASS_193 + "∷ Running scheduled task (Dec 29 3:30am)\n\n"
+            "  Called plugin:jun-ops:jun-ops, ran 6 shell commands\n\n"
+            "● Pass 193 was texted even though it was all green, so I'm testing the\n"
+            "  bridge's quiet-pass check against what my pane actually showed.\n\n"
+            "  Ran 5 shell commands · 1 failed\n\n"
+            "● Jun pass 194, 3:30 AM ET: all green\n\n"
+            "  🟢 Sites (2/2, SSL ok), services (7/7), repos, vault in sync\n\n"
+            "✻ Churned for 1m 2s · done 3:31 AM · 1 shell still running\n\n" + self.CLAUDE_IDLE_BOTTOM
+        )
+        turn = extract_last_agent_turn(raw, agent_kind="claude")
+        self.assertTrue(turn.startswith("Called plugin:jun-ops:jun-ops, ran 6 shell commands"), turn)
+        self.assertNotIn("pass 193, 12:30", turn)
+        self.assertNotIn("Churned", turn)
+        self.assertFalse(is_quiet_pass_turn(turn), turn)
+
+    def test_claude_unsubmitted_input_box_is_not_a_prompt(self) -> None:
+        green = "● Jun pass 9, 3:30 AM ET: all green\n\n  🟢 Sites (2/2, SSL ok)\n\n"
+        for box_text in ("❯\xa0okay", "❯ fix it\n  and then rerun the checks"):
+            bottom = self.CLAUDE_IDLE_BOTTOM.replace("❯\xa0okay", box_text)
+            raw = f"● Earlier answer.\n\n❯ go\n\n● Ran 2 commands\n\n{green}{bottom}"
+            turn = extract_last_agent_turn(raw, agent_kind="claude")
+            self.assertTrue(is_quiet_pass_turn(turn), turn)
+            # The submitted prompt is still found: a mark before it belongs to an earlier turn.
+            raw = f"● 🔴 [P1] old outage\n\n❯ go\n\n● Ran 2 commands\n\n{green}{bottom}"
+            self.assertFalse(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
+
+    def test_claude_turn_footer_and_recap_are_trace(self) -> None:
+        for footer in (
+            "✻ Baked for 37s · done Monday 9:30 PM",
+            "✻ Churned for 1m 2s · done 3:31 AM · 1 shell still running",
+            "※ recap: The patrol is green; PR #8's change is live.\n  Next I'll check whether it failed.",
+        ):
+            raw = f"❯ go\n\n● Done.\n\n{footer}\n\n{self.CLAUDE_IDLE_BOTTOM}"
+            self.assertEqual(extract_last_agent_turn(raw, agent_kind="claude"), "Done.", footer)
+        # Prose that merely starts like a footer is kept.
+        raw = "❯ go\n\n● Done.\n\n  ✻ Baked for 37s, but the portal is down\n"
+        self.assertIn("portal is down", extract_last_agent_turn(raw, agent_kind="claude"))
 
     def test_skip_when_green_sends_a_pass_whose_raw_turn_has_a_mark(self) -> None:
         def snap(status: str, seq: int) -> AgentSnapshot:

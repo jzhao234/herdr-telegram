@@ -1855,6 +1855,17 @@ _FINDING_TAG_RE = re.compile(r"^\[([A-Za-z0-9_-]{1,12})\]\s*(.+)$")
 _USER_TURN_PROMPT_RE = re.compile(r"^\s*(?:[❯›]\s+\S+|[│┃]\s*[❯›>]\s+\S+)")
 _AGY_DIVIDER_PROMPT_RE = re.compile(r"^>\s+\S+")
 _EMPTY_PROMPT_LINE_RE = re.compile(r"^\s*(?:[│┃]\s*)?[❯›>]\s*(?:[│┃]\s*)?$")
+# Claude Code starts a cron-fired turn with this line instead of a "❯ prompt" line.
+_SCHEDULED_TASK_TURN_RE = re.compile(r"^\s*∷\s+Running scheduled task\b")
+# The first line of Claude Code's input box, which sits between two rules at the bottom of the
+# pane and may hold text that was never submitted (a draft or a greyed prompt suggestion).
+_CLAUDE_INPUT_BOX_FIRST_RE = re.compile(r"^\s*❯(?:\s|$)")
+# Claude Code's footer after a finished turn: "✻ Churned for 1m 2s · done 3:31 AM · 1 shell still running".
+_CLAUDE_TURN_FOOTER_RE = re.compile(r"^\s*✻\s+[A-Z][a-z]+ for (?:\d+[hms]\s*)+(?:·.*)?$")
+# Claude Code's idle recap: "※ recap: ..." and its indented wrapped lines, up to a blank line.
+_CLAUDE_RECAP_RE = re.compile(r"^\s*※\s+recap:")
+# Claude Code's permission mode footer: "⏵⏵ auto mode on · 2 background tasks", "⏸ plan mode on".
+_CLAUDE_MODE_FOOTER_RE = re.compile(r"^\s*(?:⏵⏵|⏸)\s+[\w-]+(?: [\w-]+)* on\b")
 _SPINNER_PROGRESS_RE = re.compile(r"^\s*[\u2800-\u28FF]+\s+\w+ing\b.*$")
 _TOOL_TRACE_CALL_RE = re.compile(
     r"^\s*[⏺●•]\s+(?:Read|Searched|Bash|Edit|Write|Update|Glob|Grep|MultiEdit|LS|Task|Skill|Fetched)\(.*\)\s*$"
@@ -1868,10 +1879,13 @@ _AGY_COLLAPSED_ACTIONS_RE = re.compile(r"^\s*…\s+\d+\s+more actions?\b.*$")
 # One counted segment of a TUI's collapsed tool activity, such as "ran 3 shell commands" or
 # "Searched for 2 patterns". The noun must be a kind of tool output, so prose that merely starts
 # with one of these verbs ("Found 2 failing checks", "Updated the portal config") is not one.
+# Claude Code names the MCP server instead of counting: "Called plugin:jun-ops:jun-ops" or
+# "Called jun-ops 2 times". The name must hold a ":" or "-", so "Called Jun" is prose.
 _TOOL_ACTIVITY_SEGMENT = (
-    r"(?i:ran|running|read|searched(?: for)?|called|listed|wrote|edited|fetched|explored|created|updated|loaded)"
+    r"(?:(?i:ran|running|read|searched(?: for)?|called|listed|wrote|edited|fetched|explored|created|updated|loaded)"
     r" \d+ (?i:(?:shell |background )?commands?|files?|patterns?|director(?:y|ies)|(?:MCP )?tools?"
     r"|memor(?:y|ies)|(?:sub)?agents?|tasks?|timers?|crons?|lines?|urls?|pages?|skills?|search(?:es)?|quer(?:y|ies))"
+    r"|(?i:called) [a-z0-9][\w.]*(?:[:-][\w.]+)+(?: \d+ times)?)"
 )
 # The "(...)" detail a TUI puts after collapsed tool activity: "(ctrl+o to expand)" or one token
 # such as "(herdr_telegram.py)". Free text there ("(one failed)") is not tool chrome.
@@ -1988,6 +2002,8 @@ def _is_bottom_tui_chrome(
         return True
     if _CODEX_PLACEHOLDER_RE.match(line) or _SPINNER_PROGRESS_RE.match(line):
         return True
+    if _CLAUDE_MODE_FOOTER_RE.match(line):
+        return True
     if (
         _CLAUDE_STATUS_MODEL_RE.search(line)
         or _AGY_CUSTOM_MODEL_RE.search(line)
@@ -2016,9 +2032,68 @@ def _is_bottom_tui_chrome(
     return False
 
 
+def _bottom_input_box_top(lines: Sequence[str], end: int) -> int | None:
+    """Index of the top rule of Claude Code's input box when it ends right above lines[end], else None.
+
+    lines[end] must be the box's bottom rule. The box is a "❯" line plus indented
+    continuation lines with a rule above, so a submitted prompt (no rules around it)
+    or an Agy "> prompt" after a rule is never taken for it.
+    """
+    if end >= len(lines) or not _HR_DIVIDER_RE.match(lines[end]):
+        return None
+    for top in range(end - 1, max(end - 12, 0) - 1, -1):
+        if _HR_DIVIDER_RE.match(lines[top]):
+            body = lines[top + 1 : end]
+            if (
+                body
+                and _CLAUDE_INPUT_BOX_FIRST_RE.match(body[0])
+                and all(ln[:1].isspace() for ln in body[1:] if ln.strip())
+            ):
+                return top
+            return None
+    return None
+
+
+def _bottom_chrome_start(
+    lines: Sequence[str],
+    agent_kind: str = "",
+    agent_registry: AgentRegistry | None = None,
+    limit: int = 20,
+) -> int:
+    """Index where the pane's bottom chrome (footers, status lines, the input box) begins."""
+    end = len(lines)
+    while end > 0 and len(lines) - end < limit:
+        if _is_bottom_tui_chrome(lines[end - 1], agent_kind, agent_registry):
+            end -= 1
+            continue
+        # The input box is chrome even when it holds text that was not submitted.
+        box_top = _bottom_input_box_top(lines, end)
+        if box_top is None:
+            break
+        end = box_top
+    return end
+
+
+def _drop_recap_blocks(lines: Sequence[str]) -> list[str]:
+    """Drop Claude Code's "※ recap:" blocks, which restate the session rather than report the turn."""
+    kept: list[str] = []
+    in_fence = False
+    in_recap = False
+    for ln in lines:
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+        if in_recap and ln.strip() and ln[:1].isspace():
+            continue
+        in_recap = not in_fence and _CLAUDE_RECAP_RE.match(ln) is not None
+        if not in_recap:
+            kept.append(ln)
+    return kept
+
+
 def _is_turn_trace_line(line: str) -> bool:
     return bool(
         _SPINNER_PROGRESS_RE.match(line)
+        or (_CLAUDE_TURN_FOOTER_RE.match(line) and not _has_owner_content(line))
         or _TOOL_TRACE_CALL_RE.match(line)
         or _TOOL_TRACE_RESULT_RE.match(line)
         or _AGY_THOUGHT_RE.match(line)
@@ -2035,7 +2110,7 @@ def _is_user_prompt_line(
     ln = lines[idx]
     if _CODEX_PLACEHOLDER_RE.match(ln):
         return False
-    if _USER_TURN_PROMPT_RE.match(ln):
+    if _USER_TURN_PROMPT_RE.match(ln) or _SCHEDULED_TASK_TURN_RE.match(ln):
         return True
     if _AGY_DIVIDER_PROMPT_RE.match(ln) and (idx == 0 or _HR_DIVIDER_RE.match(lines[idx - 1])):
         return True
@@ -2072,10 +2147,7 @@ def _extract_latest_turn_raw_lines(
     registry = agent_registry if agent_registry is not None else DEFAULT_AGENT_REGISTRY
     custom_prefixes = registry.prompt_prefixes_for(agent_kind) if agent_kind else ()
 
-    trimmed_bottom = 0
-    while lines and trimmed_bottom < 20 and _is_bottom_tui_chrome(lines[-1], agent_kind, registry):
-        lines.pop()
-        trimmed_bottom += 1
+    lines = _drop_recap_blocks(lines[: _bottom_chrome_start(lines, agent_kind, registry)])
     while lines and not lines[0].strip():
         lines.pop(0)
     if not lines:
@@ -2244,9 +2316,7 @@ def raw_turn_has_owner_marks(
     registry = agent_registry if agent_registry is not None else DEFAULT_AGENT_REGISTRY
     custom_prefixes = registry.prompt_prefixes_for(agent_kind) if agent_kind else ()
 
-    end = len(lines)
-    while end > 0 and len(lines) - end < 20 and _is_bottom_tui_chrome(lines[end - 1], agent_kind, registry):
-        end -= 1
+    end = _bottom_chrome_start(lines, agent_kind, registry)
     start = 0
     while start < end and not lines[start].strip():
         start += 1
