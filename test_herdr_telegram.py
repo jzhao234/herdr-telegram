@@ -1881,6 +1881,7 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
         for footer in (
             "✻ Baked for 37s · done Monday 9:30 PM",
             "✻ Churned for 1m 2s · done 3:31 AM · 1 shell still running",
+            "✻ Baked for 37s · done 9:30 PM\n\n"
             "※ recap: The patrol is green; PR #8's change is live.\n  Next I'll check whether it failed.",
         ):
             raw = f"❯ go\n\n● Done.\n\n{footer}\n\n{self.CLAUDE_IDLE_BOTTOM}"
@@ -1888,6 +1889,32 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
         # Prose that merely starts like a footer is kept.
         raw = "❯ go\n\n● Done.\n\n  ✻ Baked for 37s, but the portal is down\n"
         self.assertIn("portal is down", extract_last_agent_turn(raw, agent_kind="claude"))
+
+    def test_claude_chrome_lookalikes_keep_owner_content(self) -> None:
+        bottom = self.CLAUDE_IDLE_BOTTOM
+        green = "● Jun pass 9, 3:30 AM ET: all green\n\n  🟢 Sites (2/2, SSL ok)\n\n"
+        start = "∷ Running scheduled task (Dec 29 3:30am)\n\n"
+        # Prose that starts like the scheduled task marker is not a turn boundary.
+        raw = f"{start}● 🔴 [P1] outage\n\n∷ Running scheduled task failed\n\n{green}{bottom}"
+        self.assertTrue(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
+        self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="claude")), raw)
+        # A recap line that does not follow a turn footer is agent prose and is kept.
+        raw = f"{start}● Done.\n\n※ recap: Should I merge PR #42?\n  It is green.\n\n{green}{bottom}"
+        turn = extract_last_agent_turn(raw, agent_kind="claude")
+        self.assertIn("PR #42", turn)
+        self.assertFalse(is_quiet_pass_turn(turn), turn)
+        # Prose that starts like the mode footer is not bottom chrome.
+        raw = f"{start}{green}⏸ plan mode on hold until PR #42 merges\n"
+        self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="claude")), raw)
+        # A submitted prompt and its answer between rules are not an input box.
+        rule = self.CLAUDE_RULE
+        raw = f"{start}{green}{rule}\n❯ check\n  ● 🔴 PR #42 failed\n{rule}\n"
+        self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="claude")), raw)
+        self.assertTrue(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
+        # A long draft in the input box is still the box.
+        draft = "❯ fix it\n" + "".join(f"  step {i}\n" for i in range(15))
+        raw = f"● 🔴 [P1] outage\n\n{green}" + bottom.replace("❯\xa0okay\n", draft)
+        self.assertTrue(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
 
     def test_skip_when_green_sends_a_pass_whose_raw_turn_has_a_mark(self) -> None:
         def snap(status: str, seq: int) -> AgentSnapshot:
