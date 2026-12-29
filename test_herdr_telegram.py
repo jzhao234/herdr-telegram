@@ -1906,14 +1906,26 @@ class HerdrTelegramBridgeTest(unittest.TestCase):
         # Prose that starts like the mode footer is not bottom chrome.
         raw = f"{start}{green}⏸ plan mode on hold until PR #42 merges\n"
         self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="claude")), raw)
-        # A submitted prompt and its answer between rules are not an input box.
-        rule = self.CLAUDE_RULE
-        raw = f"{start}{green}{rule}\n❯ check\n  ● 🔴 PR #42 failed\n{rule}\n"
-        self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="claude")), raw)
+        raw = f"{start}● 🔴 [P1] outage\n\n∷ Running scheduled task (failed)\n\n{green}{bottom}"
         self.assertTrue(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
-        # A long draft in the input box is still the box.
-        draft = "❯ fix it\n" + "".join(f"  step {i}\n" for i in range(15))
-        raw = f"● 🔴 [P1] outage\n\n{green}" + bottom.replace("❯\xa0okay\n", draft)
+        self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="claude")), raw)
+        # A mode footer line that carries owner content is kept.
+        raw = f"{start}{green}⏸ plan mode on · Should I merge PR #42?\n"
+        self.assertFalse(is_quiet_pass_turn(extract_last_agent_turn(raw, agent_kind="claude")), raw)
+        # A recap ends at a line that starts a new block, even an indented one.
+        raw = f"{start}● Done.\n\n✻ Baked for 37s · done 9:30 PM\n\n※ recap: all green.\n  ● PR #42 failed\n"
+        self.assertIn("PR #42 failed", extract_last_agent_turn(raw, agent_kind="claude"))
+        # A long draft in the input box, even one with an indented bullet, is still the box,
+        # so the finding above it is still the owner's.
+        rule = self.CLAUDE_RULE
+        for draft in (
+            "❯ fix it\n" + "".join(f"  step {i}\n" for i in range(15)),
+            "❯ fix these:\n  ● the portal\n  ● the CI\n",
+        ):
+            raw = f"● 🔴 [P1] outage\n\n{green}" + bottom.replace("❯\xa0okay\n", draft)
+            self.assertTrue(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
+        # A mark inside the box still counts (the noisy direction).
+        raw = f"{start}{green}{rule}\n❯ check\n  ● 🔴 PR #42 failed\n{rule}\n"
         self.assertTrue(raw_turn_has_owner_marks(raw, agent_kind="claude"), raw)
 
     def test_skip_when_green_sends_a_pass_whose_raw_turn_has_a_mark(self) -> None:

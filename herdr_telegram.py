@@ -1856,8 +1856,11 @@ _USER_TURN_PROMPT_RE = re.compile(r"^\s*(?:[❯›]\s+\S+|[│┃]\s*[❯›>]\s
 _AGY_DIVIDER_PROMPT_RE = re.compile(r"^>\s+\S+")
 _EMPTY_PROMPT_LINE_RE = re.compile(r"^\s*(?:[│┃]\s*)?[❯›>]\s*(?:[│┃]\s*)?$")
 # Claude Code starts a cron-fired turn with this line instead of a "❯ prompt" line.
-# The whole line must be that marker, so agent prose such as "∷ Running scheduled task failed" is not one.
-_SCHEDULED_TASK_TURN_RE = re.compile(r"^\s*∷\s+Running scheduled task(?: \([^()\n]*\))?\s*$")
+# The whole line must be that marker with an optional "(Dec 29 3:30am)" time, so agent prose such as
+# "∷ Running scheduled task failed" or "∷ Running scheduled task (failed)" is not one.
+_SCHEDULED_TASK_TURN_RE = re.compile(
+    r"^\s*∷\s+Running scheduled task(?: \([A-Z][a-z]{2} \d{1,2},? \d{1,2}(?::\d{2})?\s?[AaPp][Mm]\))?\s*$"
+)
 # The first line of Claude Code's input box, which sits between two rules at the bottom of the
 # pane and may hold text that was never submitted (a draft or a greyed prompt suggestion).
 _CLAUDE_INPUT_BOX_FIRST_RE = re.compile(r"^\s*❯(?:\s|$)")
@@ -1869,8 +1872,8 @@ _CLAUDE_RECAP_RE = re.compile(r"^\s*※\s+recap:")
 # Claude Code's permission mode footer: "⏵⏵ auto mode on · 2 background tasks", "⏸ plan mode on".
 # "on" must end the line or be followed by " · " or " (", so "⏸ plan mode on hold until ..." is prose.
 _CLAUDE_MODE_FOOTER_RE = re.compile(r"^\s*(?:⏵⏵|⏸)\s+[\w-]+(?: [\w-]+){0,2} on(?:\s*$|\s+[·(])")
-# Agent output inside a box body: a bullet or tool glyph means it is a transcript, not a draft.
-_TRANSCRIPT_GLYPH_RE = re.compile(r"^\s*[●⏺•⎿✻※∷✓✔✗✘]")
+# A line that starts with a prompt, bullet or tool glyph is a new block, not a recap's wrapped text.
+_TRANSCRIPT_GLYPH_RE = re.compile(r"^\s*[❯›>●⏺•⎿✻※∷✓✔✗✘]")
 _SPINNER_PROGRESS_RE = re.compile(r"^\s*[\u2800-\u28FF]+\s+\w+ing\b.*$")
 _TOOL_TRACE_CALL_RE = re.compile(
     r"^\s*[⏺●•]\s+(?:Read|Searched|Bash|Edit|Write|Update|Glob|Grep|MultiEdit|LS|Task|Skill|Fetched)\(.*\)\s*$"
@@ -2007,7 +2010,7 @@ def _is_bottom_tui_chrome(
         return True
     if _CODEX_PLACEHOLDER_RE.match(line) or _SPINNER_PROGRESS_RE.match(line):
         return True
-    if _CLAUDE_MODE_FOOTER_RE.match(line):
+    if _CLAUDE_MODE_FOOTER_RE.match(line) and not _has_owner_content(line):
         return True
     if (
         _CLAUDE_STATUS_MODEL_RE.search(line)
@@ -2041,9 +2044,10 @@ def _bottom_input_box_top(lines: Sequence[str], end: int) -> int | None:
     """Index of the top rule of Claude Code's input box when it ends right above lines[end], else None.
 
     lines[end] must be the box's bottom rule. The box is a "❯" line plus indented
-    continuation lines with a rule above and no agent output glyph, so a submitted
-    prompt (no rules around it), its answer, or an Agy "> prompt" after a rule is
-    never taken for it.
+    continuation lines with a rule above, so a submitted prompt (Claude Code draws
+    no rules around one) or an Agy "> prompt" after a rule is never taken for it.
+    Any indented line counts as draft text: missing a draft would make its "❯" the
+    latest prompt and hide the turn above it from the owner-mark scan.
     """
     if end >= len(lines) or not _HR_DIVIDER_RE.match(lines[end]):
         return None
@@ -2053,7 +2057,7 @@ def _bottom_input_box_top(lines: Sequence[str], end: int) -> int | None:
             if (
                 body
                 and _CLAUDE_INPUT_BOX_FIRST_RE.match(body[0])
-                and all(ln[:1].isspace() and not _TRANSCRIPT_GLYPH_RE.match(ln) for ln in body[1:] if ln.strip())
+                and all(ln[:1].isspace() for ln in body[1:] if ln.strip())
             ):
                 return top
             return None
@@ -2093,7 +2097,7 @@ def _drop_recap_blocks(lines: Sequence[str]) -> list[str]:
     for ln in lines:
         if ln.lstrip().startswith("```"):
             in_fence = not in_fence
-        if in_recap and ln.strip() and ln[:1].isspace():
+        if in_recap and ln.strip() and ln[:1].isspace() and not _TRANSCRIPT_GLYPH_RE.match(ln):
             continue
         in_recap = (
             not in_fence and _CLAUDE_RECAP_RE.match(ln) is not None and _CLAUDE_TURN_FOOTER_RE.match(prev) is not None
