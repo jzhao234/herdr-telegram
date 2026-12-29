@@ -1907,7 +1907,7 @@ _FINDING_MARK_RE = re.compile(r"[🔴🟡📝]|\[(?:P\d|Note)\]", re.IGNORECASE)
 # The "pr" in "gh pr list" is the GitHub CLI's subcommand, not a PR mention; a merge, "#12" or another
 # "pr" on that line still counts.
 _PR_WORD_RE = re.compile(
-    r"#\d+|/pull/\d+|(?<!no )(?<!\bgh )\b(?:PRs?|PR\d+|pull requests?|merg\w*|revert\w*)\b",
+    r"#\d+|/pull/\d+|(?<!no )\b(?:(?-i:(?<!\bgh ))PRs?|PR\d+|pull requests?|merg\w*|revert\w*)\b",
     re.IGNORECASE,
 )
 _FAILURE_WORD_RE = re.compile(
